@@ -1,0 +1,122 @@
+Review AI fundamentals (architecture, agents, tools, reasoning loops).
+Set up the local or cloud environment using resources from any provider or local infrastructure.
+Install and configure a local IDE (IntelliJ IDEA with Codemie/Copilot plugin, VS Code with AI plugin, Claude Code, etc.)
+Create a Project repository 
+Complete the initial set of foundational learning covering agents, prompt engineering, etc.
+Acceptance Criteria:
+
+An engineer understands the core components of a modern AI platform.
+The environment is configured.
+The personal repository is configured and shared in Jira comments.
+Ready to begin the PoC concept definition.
+Review the questions at the end of this Description section and evaluate your knowledge and understanding of AI principles.
+ 
+
+
+GitHub: A GitHub repository with the ability to share code.
+
+Optionally, you can use Spec Driven Development (SpecKit) for the implementation:
+GitHub repo: https://github.com/github/spec-kit 
+Tutorial: https://www.youtube.com/playlist?list=PL4cUxeGkcC9h9RbDpG8ZModUzwy45tLjb 
+ 
+
+Important Note: It would be great to implement the whole solution at level 3-4, but level 2 is still fine.
+
+Level	What It Looks Like
+1	AI finishes your sentences. You do everything else.
+2	AI writes whole functions or files. You review every single change.
+3	AI generates code from specs. Holdout scenarios gate quality. You approve the merge.
+3.5	Same as 3, except some services auto-merge without you.
+4	Full dark factory. Specs go in, tested code comes out merged, your existing pipeline deploys it
+
+
+
+
+Questions for the self-evaluation:
+📌  SECTION 1: RAG Architecture
+Foundational Questions
+
+Can you explain what Retrieval-Augmented Generation (RAG) is and walk me through its core workflow from user query to final response?
+Why would you choose to use RAG instead of relying solely on a pre-trained LLM? What problem does it solve?
+What are the key components of a RAG pipeline, and how do they interact with each other?
+Intermediate Questions
+
+How does the retrieval step in RAG differ from a traditional keyword-based search?
+What happens when the retrieved context is irrelevant or contradicts the model's training data? How would you handle that?
+Can you describe the difference between naive RAG, advanced RAG, and modular RAG architectures?
+Deep-Dive Questions
+
+How would you evaluate the quality of a RAG system? What metrics would you use?
+What are the failure modes of a RAG pipeline, and how would you debug them in production?
+How would you handle a scenario where the user's query requires information from multiple retrieved chunks that may conflict with each other?
+ 
+
+📌  SECTION 2: Vector Databases
+Foundational Questions
+
+What is a vector database, and how is it fundamentally different from a traditional relational database?
+Can you explain what an embedding is and how it is generated from raw text?
+Why do we store embeddings in vector databases rather than in standard databases?
+Intermediate Questions
+
+What indexing strategies are used in vector databases (e.g., HNSW, IVF, Flat)? Can you explain the trade-offs between them?
+How does Approximate Nearest Neighbor (ANN) search work, and why is it preferred over exact search in production systems?
+Which vector databases have you worked with (e.g., Pinecone, Weaviate, Qdrant, Chroma, pgvector)? What were your criteria for selecting one over another?
+Deep-Dive Questions
+
+How would you handle embedding drift when your embedding model is updated but your vector store still contains old embeddings?
+What strategies would you use to optimize retrieval relevance in a vector database at scale?
+How would you design a hybrid search system that combines vector similarity search with keyword-based filtering?
+ 
+
+📌  SECTION 3: Model Configuration & Parameters
+Foundational Questions
+
+What does the temperature parameter control in an LLM, and when would you set it to a low value versus a high value?
+What is the max tokens parameter, and how does it affect the model's response?
+Intermediate Questions
+
+Can you explain Top-P (nucleus sampling) and how it differs from Top-K sampling? When would you use one over the other?
+What are frequency penalties and presence penalties? How do they influence output repetition and diversity?
+How would you configure model parameters differently for a creative writing task versus a factual Q&A system?
+Deep-Dive Questions
+
+What is output determinism, and how would you achieve near-deterministic outputs from an LLM in a production setting?
+How do parameters like temperature interact with each other? Can conflicting parameter settings cause unintended behavior?
+If a deployed model is producing inconsistent or hallucinated outputs, which parameters would you adjust first and why?
+ 
+
+📌  SECTION 4: Context Management
+Foundational Questions
+
+What is a context window in the context of LLMs, and why does it matter?
+How do token limits vary across models you have worked with (e.g., GPT-4/5, Claude, Gemini, Llama)? Can you give approximate figures?
+What happens when a user's input exceeds the model's maximum context length?
+Intermediate Questions
+
+What strategies would you use to handle documents or conversations that exceed the context window limit?
+How does the chunking strategy affect the quality of information passed into the context window during a RAG pipeline?
+What is the difference between sliding window, hierarchical summarization, and retrieval-based approaches to managing long contexts?
+Deep-Dive Questions
+
+How does the "lost in the middle" problem affect LLM performance with long contexts, and how would you mitigate it?
+What are the cost and latency implications of using larger context windows in production, and how would you optimize for both?
+How would you design a memory system for a multi-turn conversational AI that maintains coherence beyond a single context window?
+ 
+
+📌  SECTION 5: Model Differentiation
+Foundational Questions
+
+What are the key differences between GPT-4/5, Claude, and Gemini in terms of capabilities and use cases?
+What is the difference between a proprietary model (e.g., OpenAI GPT) and an open-source model (e.g., Llama, Mistral)? What are the trade-offs?
+How would you decide which LLM to use for a given business use case?
+Intermediate Questions
+
+What are the architectural differences between encoder-only, decoder-only, and encoder-decoder transformer models? Can you give examples of each?
+When would you choose a smaller, fine-tuned model over a large general-purpose model like GPT-4/5?
+How do instruction-tuned models differ from base models, and when is each appropriate?
+Deep-Dive Questions
+
+Can you compare the performance trade-offs between Mistral 7B, Llama 3, and GPT-4/5 for a cost-sensitive enterprise application?
+What factors would you evaluate when benchmarking two competing LLMs for a specific production task?
+How does model quantization (e.g., GGUF, INT8, INT4) affect model performance, accuracy, and deployment feasibility?

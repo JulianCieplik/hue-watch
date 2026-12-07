@@ -22,6 +22,11 @@ import com.vectorglow.data.model.LightState
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.model.ProjectedLightPoint
 import com.vectorglow.data.model.Vec3
+import com.vectorglow.data.remote.MoodGenerationException
+import com.vectorglow.data.remote.MoodGenerationPhase
+import com.vectorglow.data.remote.MoodGenerator
+import com.vectorglow.data.remote.MoodGeneratorRepository
+import com.vectorglow.data.remote.MoodSpatialMapper
 import com.vectorglow.data.storage.PersistedSettings
 import com.vectorglow.data.storage.ProfileRepository
 import com.vectorglow.domain.animation.ColorSpace
@@ -41,6 +46,7 @@ import com.vectorglow.hardware.SimulatedLightController
 import com.vectorglow.sensor.OrientationTracker
 import kotlin.math.floor
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -95,6 +101,9 @@ data class VectorGlowUiState(
     val paletteOffset: Float = 0f,
     val palettePinMode: PalettePinMode = PalettePinMode.SINGLE_LIGHT_LOCK,
     val selectedPaletteTargetId: String = DefaultProfiles.defaultLightIds.first(),
+    // Voice-to-Mood generation state
+    val moodGenerationPhase: MoodGenerationPhase = MoodGenerationPhase.IDLE,
+    val moodGenerationMessage: String? = null,
     // Animation state
     val animationMode: AnimationMode = AnimationMode.LEFT_TO_RIGHT,
     val isAnimating: Boolean = false,
@@ -119,6 +128,7 @@ data class VectorGlowUiState(
 class VectorGlowViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = ProfileRepository(application)
+    private val moodGenerator: MoodGenerator = MoodGeneratorRepository()
     private val orientationTracker = OrientationTracker(application)
     private val haptics = HapticController(application)
     private val gestureMachine = GestureStateMachine(GestureConfig(idleTimeoutMs = 20_000L))
@@ -131,6 +141,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     private var animationJob: Job? = null
     private var calibrationJob: Job? = null
     private var blackoutPulseJob: Job? = null
+    private var moodGenerationJob: Job? = null
     private var stopScanHandle: (() -> Unit)? = null
 
     private val intendedStates = mutableMapOf<String, LightState>()
@@ -323,6 +334,8 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             state.discoveredDevices.any { it.bonding } ||
             state.gesture.lockedTargetId != null ||
             state.gesture.mode == GestureMode.DIMMING ||
+            state.moodGenerationPhase == MoodGenerationPhase.PAINTING ||
+            state.moodGenerationPhase == MoodGenerationPhase.MIXING ||
             recentWristMotion
     }
 
@@ -334,7 +347,9 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             pendingBondMac != null ||
             state.discoveredDevices.any { it.bonding } ||
             state.gesture.lockedTargetId != null ||
-            state.gesture.mode == GestureMode.DIMMING
+            state.gesture.mode == GestureMode.DIMMING ||
+            state.moodGenerationPhase == MoodGenerationPhase.PAINTING ||
+            state.moodGenerationPhase == MoodGenerationPhase.MIXING
 
     fun startForegroundSensors() {
         val now = System.currentTimeMillis()
@@ -665,7 +680,15 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     fun selectScenePreset(scene: MoodScene) {
         gestureMachine.touch(System.currentTimeMillis())
         val palette = CyclicPalette.fromMoodScene(scene)
-        _uiState.update { it.copy(activePalette = palette, statusMessage = scene.title) }
+        _uiState.update {
+            it.copy(
+                activePalette = palette,
+                paletteOffset = 0f,
+                moodGenerationPhase = MoodGenerationPhase.IDLE,
+                moodGenerationMessage = null,
+                statusMessage = scene.title,
+            )
+        }
         for (assignment in scene.assignments) {
             val xy = ColorSpace.hexToCieXy(assignment.hex)
             recordIntendedState(
@@ -880,10 +903,173 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun onSpeakMoodStub() {
-        gestureMachine.touch(System.currentTimeMillis())
+    fun notifyVoiceLaunchFeedback() {
+        val now = System.currentTimeMillis()
+        gestureMachine.touch(now)
         haptics.bezelDetent()
-        _uiState.update { it.copy(statusMessage = "Voice mood (Phase 2)") }
+        _uiState.update { it.copy(keepScreenOn = computeKeepScreenOn(it, now)) }
+    }
+
+    fun onVoiceRecognitionUnavailable() {
+        val now = System.currentTimeMillis()
+        gestureMachine.touch(now)
+        _uiState.update {
+            it.copy(
+                moodGenerationPhase = MoodGenerationPhase.ERROR,
+                moodGenerationMessage = "No voice input",
+                statusMessage = "Speech input unavailable",
+            )
+        }
+    }
+
+    fun generateMoodFromTranscript(transcript: String) {
+        val cleanTranscript = transcript.trim()
+        if (cleanTranscript.isEmpty()) return
+        val activePhase = _uiState.value.moodGenerationPhase
+        if (activePhase == MoodGenerationPhase.PAINTING || activePhase == MoodGenerationPhase.MIXING) {
+            return
+        }
+
+        if (_uiState.value.isAnimating) {
+            stopAnimation()
+        }
+
+        val startedAt = System.currentTimeMillis()
+        gestureMachine.touch(startedAt)
+
+        moodGenerationJob?.cancel()
+        moodGenerationJob = viewModelScope.launch {
+            val startState = _uiState.value
+            val anchorId = startState.settings.activeAnchor
+            val startingProfile = startState.activeProfile
+            val lampCount = startingProfile.targets.size.coerceIn(1, 3)
+
+            val sortedTargets = MoodSpatialMapper.sortTargetsByAscendingUx(startingProfile.targets)
+            val zoneLabels = MoodSpatialMapper.zonesForTargetCount(sortedTargets.size)
+            val sortedSummary = sortedTargets.mapIndexed { idx, target ->
+                val zone = zoneLabels.getOrNull(idx) ?: target.areaTag
+                val uxStr = target.coordinate?.uX?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "?"
+                "$zone=${target.id}(u_x=$uxStr)"
+            }.joinToString(", ")
+            MoodGeneratorRepository.logLong(
+                tag = MoodGeneratorRepository.TAG,
+                label = "Request Dispatch",
+                text = "transcript=\"$cleanTranscript\", profile=${anchorId.name}, sortedTargets=[$sortedSummary]",
+            )
+
+            _uiState.update { state ->
+                val next = state.copy(
+                    moodGenerationPhase = MoodGenerationPhase.PAINTING,
+                    moodGenerationMessage = "Painting...",
+                    statusMessage = "Painting...",
+                )
+                next.copy(keepScreenOn = computeKeepScreenOn(next, startedAt))
+            }
+
+            val result = moodGenerator.generateMood(
+                transcript = cleanTranscript,
+                profile = anchorId,
+                lampCount = lampCount,
+            ) { stage ->
+                val label = when (stage) {
+                    MoodGenerationPhase.PAINTING -> "Painting..."
+                    MoodGenerationPhase.MIXING -> "Mixing..."
+                    else -> null
+                }
+                val now = System.currentTimeMillis()
+                gestureMachine.touch(now)
+                _uiState.update { state ->
+                    val next = state.copy(
+                        moodGenerationPhase = stage,
+                        moodGenerationMessage = label,
+                        statusMessage = label ?: state.statusMessage,
+                    )
+                    next.copy(keepScreenOn = computeKeepScreenOn(next, now))
+                }
+            }
+
+            result.onSuccess { generated ->
+                val finishNow = System.currentTimeMillis()
+                gestureMachine.touch(finishNow)
+                val latestState = _uiState.value
+                val latestProfile = latestState.settings.profiles[anchorId] ?: startingProfile
+                val mapped = MoodSpatialMapper.mapToRoom(
+                    generated = generated,
+                    activeProfile = latestProfile,
+                    transcript = cleanTranscript,
+                )
+                MoodGeneratorRepository.logLong(
+                    tag = MoodGeneratorRepository.TAG,
+                    label = "Applied Scene Bulbs",
+                    text = mapped.scene.assignments.joinToString("\n") { a ->
+                        "area=${a.areaTag}, mac=${a.hueLightId}, hex=${a.hex}, brightness=${(a.brightness * 100).toInt()}%"
+                    },
+                )
+                val newPalette = CyclicPalette.fromMoodScene(mapped.scene)
+                val updatedTargets = latestProfile.targets.map { target ->
+                    val pin = mapped.pinnedOffsetsByTargetId[target.id]
+                    if (pin != null) target.copy(pinnedPaletteOffset = pin) else target
+                }
+                val updatedProfiles = latestState.settings.profiles +
+                    (anchorId to latestProfile.copy(targets = updatedTargets))
+                val filteredScenes = latestState.settings.savedScenes.filterNot {
+                    it.title == mapped.scene.title
+                }
+
+                mapped.targetStatesById.forEach { (targetId, lightState) ->
+                    recordIntendedState(targetId, lightState)
+                }
+
+                lastPaletteStopIndex = 0
+                haptics.dimEntered()
+
+                _uiState.update { state ->
+                    val next = state.copy(
+                        settings = state.settings.copy(
+                            profiles = updatedProfiles,
+                            savedScenes = listOf(mapped.scene) + filteredScenes,
+                        ),
+                        activePalette = newPalette,
+                        paletteOffset = 0f,
+                        palettePinMode = PalettePinMode.HARMONY_ROTATION,
+                        moodGenerationPhase = MoodGenerationPhase.APPLIED,
+                        moodGenerationMessage = mapped.scene.title,
+                        statusMessage = mapped.scene.title,
+                    )
+                    next.copy(keepScreenOn = computeKeepScreenOn(next, finishNow))
+                }
+
+                recomputeFieldProjection()
+
+                coroutineScope {
+                    val hardwareJob = launch {
+                        controller.applyScene(mapped.scene)
+                    }
+                    val persistJob = launch {
+                        repository.saveGeneratedMoodScene(
+                            anchorId = anchorId,
+                            scene = mapped.scene,
+                            pinnedOffsetsByTargetId = mapped.pinnedOffsetsByTargetId,
+                        )
+                    }
+                    hardwareJob.join()
+                    persistJob.join()
+                }
+            }.onFailure { throwable ->
+                val errNow = System.currentTimeMillis()
+                gestureMachine.touch(errNow)
+                val label = (throwable as? MoodGenerationException)?.uiLabel ?: "Try again"
+                haptics.bezelDetent()
+                _uiState.update { state ->
+                    val next = state.copy(
+                        moodGenerationPhase = MoodGenerationPhase.ERROR,
+                        moodGenerationMessage = label,
+                        statusMessage = label,
+                    )
+                    next.copy(keepScreenOn = computeKeepScreenOn(next, errNow))
+                }
+            }
+        }
     }
 
     fun onMapperZoneCrossed() {
@@ -1138,6 +1324,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         animationJob?.cancel()
         calibrationJob?.cancel()
         blackoutPulseJob?.cancel()
+        moodGenerationJob?.cancel()
         stopForegroundSensorsAndDisconnect()
         (controller as? BleLightController)?.closeImmediately()
     }

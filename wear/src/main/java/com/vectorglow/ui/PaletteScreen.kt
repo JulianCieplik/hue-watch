@@ -1,5 +1,16 @@
 package com.vectorglow.ui
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +62,7 @@ import com.vectorglow.data.model.AnchorId
 import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.MoodScene
+import com.vectorglow.data.remote.MoodGenerationPhase
 import com.vectorglow.domain.animation.ColorSpace
 import com.vectorglow.domain.math.VectorMath
 import com.vectorglow.ui.theme.NightPalette
@@ -61,8 +74,9 @@ import kotlinx.coroutines.yield
 /**
  * Screen 1: **Voice Mood & Color Ring**
  *
- * Displays the active anchor (`COUCH` / `BED`), current mood title, front mood room view with
- * 3 bulbs mapped to Left / Above-Center / Right, a speak-to-chat microphone bubble (Phase 2 stub),
+ * Displays the active anchor (`COUCH` / `BED`), current or generated mood title / status, front
+ * mood room view with 3 bulbs mapped to Left / Above-Center / Right, a Speak Bubble button
+ * launching native `RecognizerIntent.ACTION_RECOGNIZE_SPEECH` into Gemini two-stage generation,
  * and the rotating outer color ring controlled by Watch 7 bezel (`onRotaryScrollEvent`), outer-ring
  * tap, or outer-ring drag without blocking `HorizontalPager` swipes across the center.
  */
@@ -75,11 +89,39 @@ fun PaletteScreen(
     onTogglePinMode: () -> Unit,
     onSelectTarget: (String) -> Unit,
     onCycleScenePreset: (MoodScene) -> Unit,
-    onSpeakMoodClick: () -> Unit,
+    onBeforeVoiceLaunch: () -> Unit,
+    onVoiceTranscript: (String) -> Unit,
+    onVoiceUnavailable: () -> Unit,
 ) {
     val focusRequester = remember { FocusRequester() }
     val palette = uiState.activePalette
     val targets = uiState.activeProfile.targets.take(3)
+    val generationPhase = uiState.moodGenerationPhase
+    val isGenerating = generationPhase == MoodGenerationPhase.PAINTING ||
+        generationPhase == MoodGenerationPhase.MIXING
+
+    val speechLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val transcript = matches?.firstOrNull()?.trim()
+            if (!transcript.isNullOrBlank()) {
+                onVoiceTranscript(transcript)
+            }
+        }
+    }
+
+    val spinTransition = rememberInfiniteTransition(label = "moodGenSpin")
+    val spinnerAngle by spinTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "moodGenAngle",
+    )
 
     LaunchedEffect(isPageActive) {
         if (isPageActive) {
@@ -267,16 +309,29 @@ fun PaletteScreen(
 
                     Spacer(modifier = Modifier.height(3.dp))
 
+                    val headerText = when (generationPhase) {
+                        MoodGenerationPhase.PAINTING -> "Painting..."
+                        MoodGenerationPhase.MIXING -> "Mixing..."
+                        MoodGenerationPhase.ERROR -> uiState.moodGenerationMessage ?: "Try again"
+                        MoodGenerationPhase.APPLIED, MoodGenerationPhase.IDLE -> palette.title
+                    }
+                    val headerColor = when (generationPhase) {
+                        MoodGenerationPhase.PAINTING -> NightPalette.SoftAmber
+                        MoodGenerationPhase.MIXING -> Color(0xFF38BDF8)
+                        MoodGenerationPhase.ERROR -> NightPalette.EmberRed
+                        MoodGenerationPhase.APPLIED, MoodGenerationPhase.IDLE -> Color.White
+                    }
+
                     Text(
-                        text = palette.title,
+                        text = headerText,
                         fontSize = 12.sp,
                         lineHeight = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
+                        color = headerColor,
                         textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable {
+                        modifier = Modifier.clickable(enabled = !isGenerating) {
                             if (nextScene != null) onCycleScenePreset(nextScene)
                         },
                     )
@@ -293,30 +348,64 @@ fun PaletteScreen(
                         .height(58.dp),
                 )
 
-                // Bottom: Speak-to-chat microphone bubble (Phase 2 voice stub)
+                // Bottom: Speak Bubble triggering native Wear OS Speech Recognizer -> Gemini pipeline
+                val bubbleRingColor = when (generationPhase) {
+                    MoodGenerationPhase.PAINTING -> NightPalette.SoftAmber
+                    MoodGenerationPhase.MIXING -> Color(0xFF38BDF8)
+                    MoodGenerationPhase.ERROR -> NightPalette.EmberRed
+                    MoodGenerationPhase.APPLIED -> Color(0xFF4ADE80)
+                    MoodGenerationPhase.IDLE -> Color.White.copy(alpha = 0.78f)
+                }
                 Box(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
                         .background(Color(0xFF141418))
-                        .border(1.5.dp, Color.White.copy(alpha = 0.78f), CircleShape)
-                        .clickable { onSpeakMoodClick() },
+                        .border(
+                            width = if (isGenerating) 1.dp else 1.5.dp,
+                            color = if (isGenerating) bubbleRingColor.copy(alpha = 0.25f) else bubbleRingColor,
+                            shape = CircleShape,
+                        )
+                        .clickable(enabled = !isGenerating) {
+                            onBeforeVoiceLaunch()
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(
+                                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                                )
+                                putExtra(RecognizerIntent.EXTRA_PROMPT, "Describe lighting mood")
+                            }
+                            runCatching { speechLauncher.launch(intent) }
+                                .onFailure { onVoiceUnavailable() }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
+                    if (isGenerating) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawArc(
+                                color = bubbleRingColor,
+                                startAngle = spinnerAngle - 90f,
+                                sweepAngle = 220f,
+                                useCenter = false,
+                                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+                            )
+                        }
+                    }
                     Canvas(modifier = Modifier.size(16.dp)) {
                         val w = size.width
                         val h = size.height
                         val stroke = 1.6.dp.toPx()
+                        val micColor = if (isGenerating) Color.White.copy(alpha = 0.55f) else Color.White
                         // Mic capsule
                         drawRoundRect(
-                            color = Color.White,
+                            color = micColor,
                             topLeft = Offset(w * 0.34f, h * 0.12f),
                             size = Size(w * 0.32f, h * 0.46f),
                             cornerRadius = CornerRadius(w * 0.16f, w * 0.16f),
                         )
                         // Mic cradle arc
                         drawArc(
-                            color = Color.White,
+                            color = micColor,
                             startAngle = 0f,
                             sweepAngle = 180f,
                             useCenter = false,
@@ -326,14 +415,14 @@ fun PaletteScreen(
                         )
                         // Stem & base
                         drawLine(
-                            color = Color.White,
+                            color = micColor,
                             start = Offset(w * 0.5f, h * 0.72f),
                             end = Offset(w * 0.5f, h * 0.88f),
                             strokeWidth = stroke,
                             cap = StrokeCap.Round,
                         )
                         drawLine(
-                            color = Color.White,
+                            color = micColor,
                             start = Offset(w * 0.34f, h * 0.88f),
                             end = Offset(w * 0.66f, h * 0.88f),
                             strokeWidth = stroke,

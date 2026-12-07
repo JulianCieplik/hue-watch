@@ -56,11 +56,9 @@ object SettingsCodec {
         val allowed = DefaultProfiles.defaultLightIdSet
         val staleProfiles = settings.profiles.isEmpty() || settings.profiles.values.any { profile ->
             profile.targets.isEmpty() || profile.targets.any { target ->
-                if (target.id.uppercase() !in allowed) return@any true
-                val coord = target.coordinate ?: return@any true
-                val expectedOffset = DefaultProfiles.ringOffsetForUx(coord.uX)
-                target.pinnedPaletteOffset == null ||
-                    kotlin.math.abs(target.pinnedPaletteOffset - expectedOffset) > 0.01f
+                target.id.uppercase() !in allowed ||
+                    target.coordinate == null ||
+                    target.pinnedPaletteOffset == null
             }
         }
         val staleScenes = settings.savedScenes.any { scene ->
@@ -72,8 +70,8 @@ object SettingsCodec {
     /**
      * Replaces persisted profiles or scenes containing stale MAC addresses outside
      * [DefaultProfiles.defaultLightIdSet] with the current default 3-bulb configuration, and
-     * aligns `pinnedPaletteOffset` with each bulb's `(u_x)` L/C/R ring position while preserving
-     * dragged coordinates, `activeAnchor`, and `forearmAxis`.
+     * backfills any missing `coordinate` / `pinnedPaletteOffset` while preserving customized
+     * coordinates, mood-pinned palette offsets, `activeAnchor`, and `forearmAxis`.
      */
     fun migrateIfNeeded(settings: PersistedSettings): PersistedSettings {
         if (!needsMacMigration(settings)) return settings
@@ -96,7 +94,11 @@ object SettingsCodec {
                         coordinate = coord,
                         areaTag = DefaultProfiles.areaTagForUx(coord.uX),
                         name = DefaultProfiles.displayNameForUx(coord.uX),
-                        pinnedPaletteOffset = DefaultProfiles.ringOffsetForUx(coord.uX),
+                        pinnedPaletteOffset = if (hasStaleProfiles || target.pinnedPaletteOffset == null) {
+                            DefaultProfiles.ringOffsetForUx(coord.uX)
+                        } else {
+                            target.pinnedPaletteOffset
+                        },
                     )
                 },
             )
@@ -224,6 +226,29 @@ class ProfileRepository(private val context: Context) {
         updateSettings { current ->
             val filtered = current.savedScenes.filterNot { it.title == scene.title }
             current.copy(savedScenes = listOf(scene) + filtered)
+        }
+    }
+
+    suspend fun saveGeneratedMoodScene(
+        anchorId: AnchorId,
+        scene: MoodScene,
+        pinnedOffsetsByTargetId: Map<String, Float>,
+    ) {
+        updateSettings { current ->
+            val profile = current.profiles[anchorId]
+                ?: DefaultProfiles.createDefaultProfiles().getValue(anchorId)
+            val updatedTargets = profile.targets.map { target ->
+                val pin = pinnedOffsetsByTargetId[target.id]
+                    ?: pinnedOffsetsByTargetId.entries.firstOrNull {
+                        it.key.equals(target.id, ignoreCase = true)
+                    }?.value
+                if (pin != null) target.copy(pinnedPaletteOffset = pin) else target
+            }
+            val filteredScenes = current.savedScenes.filterNot { it.title == scene.title }
+            current.copy(
+                profiles = current.profiles + (anchorId to profile.copy(targets = updatedTargets)),
+                savedScenes = listOf(scene) + filteredScenes,
+            )
         }
     }
 

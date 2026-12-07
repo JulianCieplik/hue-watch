@@ -73,7 +73,12 @@ class MainActivity : ComponentActivity() {
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_START -> viewModel.startForegroundSensors()
+                        Lifecycle.Event.ON_START -> {
+                            viewModel.startForegroundSensors()
+                            if (viewModel.uiState.value.keepScreenOn) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
                         Lifecycle.Event.ON_STOP -> {
                             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             viewModel.stopForegroundSensorsAndDisconnect()
@@ -141,7 +146,9 @@ class MainActivity : ComponentActivity() {
                                     onTogglePinMode = viewModel::togglePalettePinMode,
                                     onSelectTarget = viewModel::selectPaletteTarget,
                                     onCycleScenePreset = viewModel::selectScenePreset,
-                                    onSpeakMoodClick = viewModel::onSpeakMoodStub,
+                                    onBeforeVoiceLaunch = viewModel::notifyVoiceLaunchFeedback,
+                                    onVoiceTranscript = viewModel::generateMoodFromTranscript,
+                                    onVoiceUnavailable = viewModel::onVoiceRecognitionUnavailable,
                                 )
                                 2 -> BulbMapperScreen(
                                     uiState = uiState,

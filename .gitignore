@@ -10,3 +10,6 @@ local.properties
 captures/
 *.apk
 *.aab
+*.log
+~$*
+*.pptx

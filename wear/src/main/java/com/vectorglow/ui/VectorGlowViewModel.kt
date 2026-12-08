@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -44,6 +45,8 @@ import com.vectorglow.hardware.BondRequestResult
 import com.vectorglow.hardware.LightController
 import com.vectorglow.hardware.SimulatedLightController
 import com.vectorglow.sensor.OrientationTracker
+import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.floor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -99,7 +102,7 @@ data class VectorGlowUiState(
     // Palette state
     val activePalette: CyclicPalette = CyclicPalette.DEFAULT_WHEEL,
     val paletteOffset: Float = 0f,
-    val palettePinMode: PalettePinMode = PalettePinMode.SINGLE_LIGHT_LOCK,
+    val palettePinMode: PalettePinMode = PalettePinMode.HARMONY_ROTATION,
     val selectedPaletteTargetId: String = DefaultProfiles.defaultLightIds.first(),
     // Voice-to-Mood generation state
     val moodGenerationPhase: MoodGenerationPhase = MoodGenerationPhase.IDLE,
@@ -121,8 +124,8 @@ data class VectorGlowUiState(
     val statusMessage: String? = null,
 ) {
     val activeProfile: AnchorProfile
-        get() = settings.profiles[settings.activeAnchor]
-            ?: DefaultProfiles.createDefaultProfiles().getValue(settings.activeAnchor)
+        get() = settings.profiles[AnchorId.COUCH]
+            ?: DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
 }
 
 class VectorGlowViewModel(application: Application) : AndroidViewModel(application) {
@@ -153,6 +156,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     private var lastIdleExitCallback: (() -> Unit)? = null
     private var lastPaletteStopIndex: Int = 0
     private var pendingBondMac: String? = null
+    private var hasSyncedSavedMoodOnStartup: Boolean = false
 
     private val bondStateReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -206,8 +210,9 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             repository.settingsFlow.collectLatest { settings ->
                 _uiState.update { state ->
-                    val profile = settings.profiles[settings.activeAnchor]
-                        ?: DefaultProfiles.createDefaultProfiles().getValue(settings.activeAnchor)
+                    val couchSettings = settings.copy(activeAnchor = AnchorId.COUCH)
+                    val profile = couchSettings.profiles[AnchorId.COUCH]
+                        ?: DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
                     val firstId = profile.targets.firstOrNull()?.id ?: state.selectedPaletteTargetId
                     val validPaletteTarget = if (profile.targets.any { it.id == state.selectedPaletteTargetId }) {
                         state.selectedPaletteTargetId
@@ -219,8 +224,36 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                     } else {
                         firstId
                     }
+                    val latestSavedScene = couchSettings.savedScenes.firstOrNull()
+                    val shouldResetEmptyState = couchSettings.savedScenes.isEmpty() &&
+                        state.moodGenerationPhase != MoodGenerationPhase.PAINTING &&
+                        state.moodGenerationPhase != MoodGenerationPhase.MIXING &&
+                        state.moodGenerationPhase != MoodGenerationPhase.APPLIED
+                    val shouldRestoreSavedMood = !hasSyncedSavedMoodOnStartup &&
+                        latestSavedScene != null &&
+                        state.activePalette.id == CyclicPalette.DEFAULT_WHEEL.id &&
+                        state.moodGenerationPhase == MoodGenerationPhase.IDLE
+                    if (shouldRestoreSavedMood || couchSettings.savedScenes.isEmpty()) {
+                        hasSyncedSavedMoodOnStartup = true
+                    }
+                    val nextPalette = when {
+                        shouldResetEmptyState -> CyclicPalette.DEFAULT_WHEEL
+                        shouldRestoreSavedMood -> CyclicPalette.fromMoodScene(
+                            scene = latestSavedScene!!,
+                            id = "restored_${latestSavedScene.title}_${latestSavedScene.paletteHex.joinToString(",")}",
+                        )
+                        else -> state.activePalette
+                    }
+                    val nextOffset = when {
+                        shouldResetEmptyState || shouldRestoreSavedMood -> 0f
+                        else -> state.paletteOffset
+                    }
                     state.copy(
-                        settings = settings,
+                        settings = couchSettings,
+                        activePalette = nextPalette,
+                        paletteOffset = nextOffset,
+                        moodGenerationPhase = if (shouldResetEmptyState) MoodGenerationPhase.IDLE else state.moodGenerationPhase,
+                        moodGenerationMessage = if (shouldResetEmptyState) null else state.moodGenerationMessage,
                         selectedPaletteTargetId = validPaletteTarget,
                         selectedCalibrationTargetId = validCalTarget,
                     )
@@ -431,7 +464,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             liveVectorRaw = vec,
             targets = targets,
             lightStates = effectiveLightStates(),
-            activeAnchor = state.settings.activeAnchor,
+            activeAnchor = AnchorId.COUCH,
             nowMs = nowMs,
             isAnimationActive = shouldSuppressIdleExit(state),
             watchFaceUpZ = watchFaceUpZ,
@@ -464,7 +497,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         if (isAimPage && snapshot.mode == GestureMode.DIMMING) {
             val targetId = snapshot.lockedTargetId ?: return
             val targetBrightness = snapshot.targetBrightness ?: return
-            pushPitchDimUpdate(targetId, targetBrightness, snapshot.bedNightSafeActivated)
+            pushPitchDimUpdate(targetId, targetBrightness)
         }
     }
 
@@ -537,23 +570,16 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     private fun pushPitchDimUpdate(
         targetId: String,
         brightness: Float,
-        bedNightSafeActivated: Boolean,
     ) {
         val prev = intendedStates[targetId] ?: _uiState.value.lightStates[targetId]
         val shouldTurnOff = brightness <= 0.005f
-        val nextState = when {
-            shouldTurnOff -> (prev ?: LightState(isOn = false, brightness = 0f)).copy(
+        val nextState = if (shouldTurnOff) {
+            (prev ?: LightState(isOn = false, brightness = 0f)).copy(
                 isOn = false,
                 brightness = 0f,
             )
-            bedNightSafeActivated && (prev == null || !prev.isOn || prev.cieX == null) -> LightState(
-                isOn = true,
-                brightness = brightness.coerceAtLeast(0.01f),
-                cieX = DefaultProfiles.BED_SAFE_AMBER_CIE_X,
-                cieY = DefaultProfiles.BED_SAFE_AMBER_CIE_Y,
-                mirek = DefaultProfiles.BED_SAFE_AMBER_MIREK,
-            )
-            else -> (prev ?: LightState(isOn = true, brightness = brightness)).copy(
+        } else {
+            (prev ?: LightState(isOn = true, brightness = brightness)).copy(
                 isOn = true,
                 brightness = brightness,
             )
@@ -572,7 +598,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = System.currentTimeMillis()
         val snap = gestureMachine.onTap(
             lightStates = effectiveLightStates(),
-            activeAnchor = state.settings.activeAnchor,
+            activeAnchor = AnchorId.COUCH,
             nowMs = nowMs,
         )
         emitHapticCues(snap.hapticCues)
@@ -585,11 +611,6 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             activePage = state.activePage,
             sensorActive = state.sensorActive,
         )
-        if (snap.mode == GestureMode.DIMMING && snap.bedNightSafeActivated) {
-            snap.lockedTargetId?.let { id ->
-                pushPitchDimUpdate(id, snap.targetBrightness ?: 0.01f, true)
-            }
-        }
     }
 
     fun setDemoAimAngle(targetId: String) {
@@ -610,25 +631,15 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             ?: _uiState.value.lightStates[targetId]
             ?: LightState(isOn = true, brightness = 0.35f)
         val nextB = (prev.brightness + deltaBrightness).coerceIn(0f, 1f)
-        val bedNightSafe = _uiState.value.settings.activeAnchor == AnchorId.BED && !prev.isOn && nextB > 0f
-        pushPitchDimUpdate(targetId, nextB, bedNightSafe)
+        pushPitchDimUpdate(targetId, nextB)
     }
 
     fun toggleLightPower(targetId: String) {
         gestureMachine.touch(System.currentTimeMillis())
         val prev = intendedStates[targetId] ?: _uiState.value.lightStates[targetId]
         val nextOn = !(prev?.isOn ?: false)
-        val nextState = if (nextOn && _uiState.value.settings.activeAnchor == AnchorId.BED && (prev == null || !prev.isOn)) {
-            LightState(
-                isOn = true,
-                brightness = 0.01f,
-                cieX = DefaultProfiles.BED_SAFE_AMBER_CIE_X,
-                cieY = DefaultProfiles.BED_SAFE_AMBER_CIE_Y,
-                mirek = DefaultProfiles.BED_SAFE_AMBER_MIREK,
-            )
-        } else {
-            (prev ?: LightState(isOn = nextOn, brightness = if (nextOn) 0.5f else 0f)).copy(isOn = nextOn)
-        }
+        val nextState = (prev ?: LightState(isOn = nextOn, brightness = if (nextOn) 0.5f else 0f))
+            .copy(isOn = nextOn)
         recordIntendedState(targetId, nextState)
         if (!isInBlackoutWindow || targetId != activePulseTargetId) {
             viewModelScope.launch {
@@ -638,15 +649,6 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                     controller.setPower(targetId, false)
                 }
             }
-        }
-    }
-
-    fun setActiveAnchor(anchorId: AnchorId) {
-        gestureMachine.touch(System.currentTimeMillis())
-        gestureMachine.releaseLock(System.currentTimeMillis())
-        syncBlackoutPulse(null, _uiState.value.activePage, _uiState.value.sensorActive)
-        viewModelScope.launch {
-            repository.setActiveAnchor(anchorId)
         }
     }
 
@@ -679,11 +681,24 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectScenePreset(scene: MoodScene) {
         gestureMachine.touch(System.currentTimeMillis())
-        val palette = CyclicPalette.fromMoodScene(scene)
-        _uiState.update {
-            it.copy(
+        val palette = CyclicPalette.fromMoodScene(
+            scene = scene,
+            id = "preset_${scene.title}_${scene.paletteHex.joinToString(",")}",
+        )
+        lastPaletteStopIndex = 0
+        _uiState.update { state ->
+            val profile = state.activeProfile
+            val zonedById = MoodSpatialMapper.assignZonesViewerRelative(profile).associateBy { it.target.id }
+            val updatedTargets = profile.targets.map { target ->
+                val zone = zonedById[target.id]?.zone ?: target.areaTag
+                target.copy(pinnedPaletteOffset = CyclicPalette.defaultPinOffsetForZone(zone))
+            }
+            val updatedProfiles = state.settings.profiles + (AnchorId.COUCH to profile.copy(targets = updatedTargets))
+            state.copy(
+                settings = state.settings.copy(activeAnchor = AnchorId.COUCH, profiles = updatedProfiles),
                 activePalette = palette,
                 paletteOffset = 0f,
+                palettePinMode = PalettePinMode.HARMONY_ROTATION,
                 moodGenerationPhase = MoodGenerationPhase.IDLE,
                 moodGenerationMessage = null,
                 statusMessage = scene.title,
@@ -715,6 +730,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             lastPaletteStopIndex = stopIndex
             haptics.bezelDetent()
         }
+        // Only update continuous scalar ring phase; never mutate pinnedPaletteOffset.
         _uiState.update { it.copy(paletteOffset = nextOffset) }
         applyPalettePreview()
     }
@@ -734,7 +750,12 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             when (state.palettePinMode) {
                 PalettePinMode.SINGLE_LIGHT_LOCK -> {
                     val targetId = state.selectedPaletteTargetId
-                    val xy = palette.sampleCieXy(state.paletteOffset)
+                    val rgb = palette.sampleRingColorAtScreenAngle(
+                        screenAngleDeg = CyclicPalette.FIXED_SCREEN_ANGLE_CENTER_DEG,
+                        centerOffset = CyclicPalette.PIN_OFFSET_CENTER,
+                        ringRotation = state.paletteOffset,
+                    )
+                    val xy = ColorSpace.rgbToCieXy(rgb)
                     val prev = state.lightStates[targetId]
                     val brightness = (prev?.brightness ?: 0.65f).coerceAtLeast(0.15f)
                     val nextState = LightState(
@@ -940,17 +961,16 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         moodGenerationJob?.cancel()
         moodGenerationJob = viewModelScope.launch {
             val startState = _uiState.value
-            val anchorId = startState.settings.activeAnchor
+            val anchorId = AnchorId.COUCH
             val startingProfile = startState.activeProfile
             val lampCount = startingProfile.targets.size.coerceIn(1, 3)
 
-            val sortedTargets = MoodSpatialMapper.sortTargetsByAscendingUx(startingProfile.targets)
-            val zoneLabels = MoodSpatialMapper.zonesForTargetCount(sortedTargets.size)
-            val sortedSummary = sortedTargets.mapIndexed { idx, target ->
-                val zone = zoneLabels.getOrNull(idx) ?: target.areaTag
-                val uxStr = target.coordinate?.uX?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "?"
-                "$zone=${target.id}(u_x=$uxStr)"
-            }.joinToString(", ")
+            val zonedStart = MoodSpatialMapper.assignZonesViewerRelative(startingProfile)
+            val sortedSummary = zonedStart.joinToString(", ") { zoned ->
+                val zoneTitle = zoned.zone.replaceFirstChar { it.uppercase() }
+                val yawDeg = zoned.yawRad * (180f / PI.toFloat())
+                "$zoneTitle=${zoned.target.id}(yaw=${String.format(java.util.Locale.US, "%.1f", yawDeg)}deg)"
+            }
             MoodGeneratorRepository.logLong(
                 tag = MoodGeneratorRepository.TAG,
                 label = "Request Dispatch",
@@ -998,20 +1018,36 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                     activeProfile = latestProfile,
                     transcript = cleanTranscript,
                 )
+                val resolvedSummary = mapped.scene.assignments.joinToString(" | ") { a ->
+                    val zoneTitle = a.areaTag?.replaceFirstChar { it.uppercase() } ?: "Center"
+                    "$zoneTitle (${a.hueLightId}) -> ${a.hex}"
+                }
+                val paletteSummary = mapped.scene.paletteHex.joinToString(", ", "[", "]")
+                Log.i(
+                    MoodGeneratorRepository.TAG,
+                    "$resolvedSummary | palette_hex=$paletteSummary",
+                )
                 MoodGeneratorRepository.logLong(
                     tag = MoodGeneratorRepository.TAG,
                     label = "Applied Scene Bulbs",
                     text = mapped.scene.assignments.joinToString("\n") { a ->
-                        "area=${a.areaTag}, mac=${a.hueLightId}, hex=${a.hex}, brightness=${(a.brightness * 100).toInt()}%"
-                    },
+                        val zoneTitle = a.areaTag?.replaceFirstChar { it.uppercase() } ?: "Center"
+                        "$zoneTitle (${a.hueLightId}) -> ${a.hex}, brightness=${(a.brightness * 100).toInt()}%"
+                    } + "\npalette_hex=$paletteSummary",
                 )
-                val newPalette = CyclicPalette.fromMoodScene(mapped.scene)
+                val uniquePaletteId = "gen_${finishNow}_${UUID.randomUUID().toString().take(8)}"
+                val newPalette = CyclicPalette.fromMoodScene(mapped.scene, id = uniquePaletteId)
+                val assignedById = mapped.scene.assignments.associateBy { it.hueLightId }
                 val updatedTargets = latestProfile.targets.map { target ->
                     val pin = mapped.pinnedOffsetsByTargetId[target.id]
-                    if (pin != null) target.copy(pinnedPaletteOffset = pin) else target
+                    val zoneTag = assignedById[target.id]?.areaTag
+                    target.copy(
+                        pinnedPaletteOffset = pin ?: target.pinnedPaletteOffset,
+                        areaTag = zoneTag ?: target.areaTag,
+                        name = zoneTag?.replaceFirstChar { it.uppercase() } ?: target.name,
+                    )
                 }
-                val updatedProfiles = latestState.settings.profiles +
-                    (anchorId to latestProfile.copy(targets = updatedTargets))
+                val updatedProfiles = mapOf(anchorId to latestProfile.copy(targets = updatedTargets))
                 val filteredScenes = latestState.settings.savedScenes.filterNot {
                     it.title == mapped.scene.title
                 }
@@ -1026,6 +1062,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { state ->
                     val next = state.copy(
                         settings = state.settings.copy(
+                            activeAnchor = anchorId,
                             profiles = updatedProfiles,
                             savedScenes = listOf(mapped.scene) + filteredScenes,
                         ),
@@ -1046,11 +1083,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                         controller.applyScene(mapped.scene)
                     }
                     val persistJob = launch {
-                        repository.saveGeneratedMoodScene(
-                            anchorId = anchorId,
-                            scene = mapped.scene,
-                            pinnedOffsetsByTargetId = mapped.pinnedOffsetsByTargetId,
-                        )
+                        repository.saveGeneratedMoodScene(scene = mapped.scene)
                     }
                     hardwareJob.join()
                     persistJob.join()
@@ -1077,36 +1110,30 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         haptics.bezelDetent()
     }
 
-    fun saveMappedLayout(anchorId: AnchorId, coordinatesById: Map<String, BulbCoordinate>) {
+    fun saveMappedLayout(coordinatesById: Map<String, BulbCoordinate>) {
         gestureMachine.touch(System.currentTimeMillis())
-        val profile = _uiState.value.settings.profiles[anchorId] ?: _uiState.value.activeProfile
-        val updatedTargets = profile.targets.map { target ->
-            val mapped = coordinatesById[target.id] ?: target.coordinate
-            if (mapped != null) {
-                target.copy(
-                    coordinate = mapped,
-                    areaTag = DefaultProfiles.areaTagForUx(mapped.uX),
-                    name = DefaultProfiles.displayNameForUx(mapped.uX),
-                    pinnedPaletteOffset = DefaultProfiles.ringOffsetForUx(mapped.uX),
-                )
-            } else {
-                target
-            }
+        val currentState = _uiState.value
+        val profile = currentState.activeProfile
+        val updatedProfile = MoodSpatialMapper.applyMappedLayout(
+            profile = profile,
+            coordinatesById = coordinatesById,
+        )
+        _uiState.update {
+            it.copy(
+                settings = it.settings.copy(
+                    activeAnchor = AnchorId.COUCH,
+                    profiles = mapOf(AnchorId.COUCH to updatedProfile),
+                ),
+                statusMessage = "Saved room layout",
+            )
         }
         viewModelScope.launch {
-            repository.saveMappedLayout(anchorId, updatedTargets)
+            repository.saveMappedLayout(updatedProfile.targets)
             if (_uiState.value.palettePinMode == PalettePinMode.HARMONY_ROTATION) {
-                val updatedProfile = profile.copy(targets = updatedTargets)
-                val synced = _uiState.value.copy(
-                    settings = _uiState.value.settings.copy(
-                        profiles = _uiState.value.settings.profiles + (anchorId to updatedProfile),
-                    ),
-                )
-                applyPalettePreview(synced)
+                applyPalettePreview()
             }
         }
         haptics.doubleTapLock()
-        _uiState.update { it.copy(statusMessage = "Saved ${anchorId.name} layout") }
     }
 
     fun pulseBulb(targetId: String) {
@@ -1125,7 +1152,6 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         if (_uiState.value.isCalibrating) return
         gestureMachine.touch(System.currentTimeMillis())
         calibrationSamples.clear()
-        val anchorId = _uiState.value.settings.activeAnchor
         val targetId = _uiState.value.selectedCalibrationTargetId
 
         calibrationJob = viewModelScope.launch {
@@ -1148,7 +1174,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             }
             val averaged = VectorMath.averageNormalizedVectors(calibrationSamples)
             if (averaged != Vec3.ZERO) {
-                repository.saveCalibratedVector(anchorId, targetId, averaged)
+                repository.saveCalibratedVector(targetId, averaged)
             }
             _uiState.update {
                 it.copy(

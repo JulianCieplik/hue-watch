@@ -119,6 +119,7 @@ data class LightTarget(
 data class AnchorProfile(
     @SerialName("anchor_profile") val id: AnchorId,
     val targets: List<LightTarget>,
+    @SerialName("forward_heading") val forwardHeading: Vec3? = null,
 )
 
 @Serializable

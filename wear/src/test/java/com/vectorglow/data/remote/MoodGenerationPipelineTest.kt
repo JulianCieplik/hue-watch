@@ -54,8 +54,13 @@ class MoodGenerationPipelineTest {
         assertEquals("#87CEEB", center.hex) // fell back to palette_hex[3] on invalid hex
         assertEquals(100, center.brightness) // clamped from 150 -> 100
 
-        assertEquals(0, right.paletteIndex) // coerced from -3 -> 0
+        // Conflicting index -3 collides with Left at index 0, so sync preserves Left's #2E8B57 and
+        // resolves Right to matching #87CEEB slot so every assignment matches paletteHex[paletteIndex].
+        assertEquals(3, right.paletteIndex)
         assertEquals("#87CEEB", right.hex)
+        assertEquals(mood.paletteHex[left.paletteIndex], left.hex)
+        assertEquals(mood.paletteHex[center.paletteIndex], center.hex)
+        assertEquals(mood.paletteHex[right.paletteIndex], right.hex)
         assertEquals(84, right.brightness)
     }
 
@@ -121,8 +126,8 @@ class MoodGenerationPipelineTest {
         assertEquals("CA:85:47:17:BF:EB", mapped.scene.assignments[2].hueLightId) // Right u_x=0.85
 
         assertEquals(0.0f, mapped.pinnedOffsetsByTargetId.getValue("F4:EB:70:B8:6D:02"), 1e-4f)
-        assertEquals(0.2f, mapped.pinnedOffsetsByTargetId.getValue("CE:E7:F6:CA:D4:6A"), 1e-4f)
-        assertEquals(0.4f, mapped.pinnedOffsetsByTargetId.getValue("CA:85:47:17:BF:EB"), 1e-4f)
+        assertEquals(1f / 3f, mapped.pinnedOffsetsByTargetId.getValue("CE:E7:F6:CA:D4:6A"), 1e-4f)
+        assertEquals(2f / 3f, mapped.pinnedOffsetsByTargetId.getValue("CA:85:47:17:BF:EB"), 1e-4f)
 
         val centerXy = ColorSpace.hexToCieXy("#FFFFFF")
         val centerState = mapped.targetStatesById.getValue("CE:E7:F6:CA:D4:6A")
@@ -131,14 +136,14 @@ class MoodGenerationPipelineTest {
         assertEquals(centerXy.x, centerState.cieX!!, 1e-4f)
         assertEquals(centerXy.y, centerState.cieY!!, 1e-4f)
 
-        // Rotating palette wheel by +0.4 shifts Right bulb (0.4 + 0.4 = 0.8 = stop 4) cleanly onto Orange #FF8200.
+        // Rotating palette wheel by +2/9 shifts Right bulb (2/3 + 2/9 = 8/9 = stop 4) cleanly onto Orange #FF8200.
         val pinnedTargets = profile.targets.map { t ->
             t.copy(pinnedPaletteOffset = mapped.pinnedOffsetsByTargetId.getValue(t.id))
         }
-        val rotated = CyclicPalette.fromMoodScene(mapped.scene).sampleHarmonyColors(0.4f, pinnedTargets)
+        val rotated = CyclicPalette.fromMoodScene(mapped.scene).sampleHarmonyColors(2f / 9f, pinnedTargets)
         assertEquals("#FF8200", rotated.getValue("CA:85:47:17:BF:EB").toHex())
 
-        // Ensure DataStore migration preserves the custom mood offsets rather than overwriting them.
+        // Ensure DataStore migration preserves the fixed 12/4/8 offsets rather than overwriting them.
         val persisted = PersistedSettings(
             profiles = DefaultProfiles.createDefaultProfiles() + (AnchorId.COUCH to profile.copy(targets = pinnedTargets)),
         )
@@ -298,7 +303,7 @@ class MoodGenerationPipelineTest {
         // 5. Stage 1 HTTP 503 chain stops cleanly after 1 fallback (flash-lite -> hydrogen)
         fakeTimeMs += 5_100L
         nextStatus = 503
-        val s1Exhausted = repo.generateMood("northern lights", AnchorId.BED)
+        val s1Exhausted = repo.generateMood("northern lights", AnchorId.COUCH)
         assertTrue(s1Exhausted.exceptionOrNull() is MoodGenerationException.ServerError)
         assertEquals(
             listOf(
@@ -392,7 +397,7 @@ class MoodGenerationPipelineTest {
             transport = fakeTransport,
         )
 
-        val res = repo.generateMood("ocean breeze", AnchorId.BED)
+        val res = repo.generateMood("ocean breeze", AnchorId.COUCH)
         assertTrue(res.exceptionOrNull() is MoodGenerationException.ServerError)
         assertEquals(
             listOf(
@@ -553,5 +558,272 @@ class MoodGenerationPipelineTest {
         val wrapped = "```json\n{\"title\":\"Aurora\",\"scene_description\":\"Green sky\"}\n```"
         assertEquals("{\"title\":\"Aurora\",\"scene_description\":\"Green sky\"}", MoodGenerationValidator.stripCodeFences(wrapped))
         assertEquals(0f, VectorMath.wrapUnit(0.0f), 1e-6f)
+    }
+
+    @Test
+    fun `viewer-relative sorting orders Left Center Right accurately for North East South and West headings`() {
+        data class HeadingCase(
+            val label: String,
+            val forward: Vec3,
+            val leftVec: Vec3,
+            val centerVec: Vec3,
+            val rightVec: Vec3,
+        )
+
+        val cases = listOf(
+            HeadingCase(
+                label = "North",
+                forward = Vec3(0f, 1f, 0f),
+                leftVec = Vec3(-0.70f, 0.70f, 0.15f).normalized(),
+                centerVec = Vec3(0.00f, 0.35f, 0.94f).normalized(), // Steep overhead ceiling bulb
+                rightVec = Vec3(0.70f, 0.70f, 0.15f).normalized(),
+            ),
+            HeadingCase(
+                label = "East",
+                forward = Vec3(1f, 0f, 0f),
+                leftVec = Vec3(0.70f, 0.70f, 0.10f).normalized(),   // NE is viewer's Left
+                centerVec = Vec3(0.40f, 0.00f, 0.92f).normalized(),
+                rightVec = Vec3(0.70f, -0.70f, 0.10f).normalized(), // SE is viewer's Right
+            ),
+            HeadingCase(
+                label = "South",
+                forward = Vec3(0f, -1f, 0f),
+                leftVec = Vec3(0.70f, -0.70f, 0.10f).normalized(),  // SE is viewer's Left
+                centerVec = Vec3(0.00f, -0.35f, 0.94f).normalized(),
+                rightVec = Vec3(-0.70f, -0.70f, 0.10f).normalized(), // SW is viewer's Right
+            ),
+            HeadingCase(
+                label = "West",
+                forward = Vec3(-1f, 0f, 0f),
+                leftVec = Vec3(-0.70f, -0.70f, 0.10f).normalized(), // SW is viewer's Left
+                centerVec = Vec3(-0.40f, 0.00f, 0.92f).normalized(),
+                rightVec = Vec3(-0.70f, 0.70f, 0.10f).normalized(), // NW is viewer's Right
+            ),
+        )
+
+        for (c in cases) {
+            // Deliberately scramble target order and assign misleading raw u_x values to prove raw u_x is ignored.
+            val scrambledTargets = listOf(
+                LightTarget("mac_R", "R", directionVector = c.rightVec, coordinate = BulbCoordinate(0.10f, 0.4f)),
+                LightTarget("mac_C", "C", directionVector = c.centerVec, coordinate = BulbCoordinate(0.85f, 0.8f)),
+                LightTarget("mac_L", "L", directionVector = c.leftVec, coordinate = BulbCoordinate(0.55f, 0.4f)),
+            )
+
+            // Both explicit forwardHeading and auto-inferred null forwardHeading must resolve Left, Center, Right.
+            for (explicitHeading in listOf(c.forward, null)) {
+                val profile = AnchorProfile(
+                    id = AnchorId.COUCH,
+                    targets = scrambledTargets,
+                    forwardHeading = explicitHeading,
+                )
+                val sorted = MoodSpatialMapper.sortTargetsViewerRelative(profile)
+                assertEquals(
+                    "Expected [mac_L, mac_C, mac_R] for ${c.label} (heading=$explicitHeading)",
+                    listOf("mac_L", "mac_C", "mac_R"),
+                    sorted.map { it.id },
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `out-of-order Stage 2 assignments map strictly by normalized area name never array index`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fakeTransport = object : MoodGeneratorRepository.GeminiHttpTransport {
+            var step = 0
+            override fun postJson(url: String, apiKey: String, jsonBody: String): MoodGeneratorRepository.HttpResult {
+                step++
+                return if (step == 1) {
+                    stage1OkResult(
+                        "Poland Versus Ireland Match",
+                        "Red-white Polish flag against green-white-orange Irish flag.",
+                    )
+                } else {
+                    val outOfOrderJson = JSONObject.quote(
+                        """
+                        {
+                          "title": "Poland Versus Ireland Match",
+                          "palette_hex": ["#FFFFFF", "#DC143C", "#169B62"],
+                          "assignments": [
+                            {"area": " right ", "palette_index": 2, "hex": "#169B62", "brightness": 85},
+                            {"area": "LEFT", "palette_index": 1, "hex": "#DC143C", "brightness": 85},
+                            {"area": "Center", "palette_index": 0, "hex": "#FFFFFF", "brightness": 100}
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                    MoodGeneratorRepository.HttpResult(
+                        statusCode = 200,
+                        latencyMs = 100L,
+                        body = """{"candidates":[{"content":{"parts":[{"thought":false,"text":$outOfOrderJson}]}}]}""",
+                    )
+                }
+            }
+        }
+
+        val repo = MoodGeneratorRepository(
+            apiKeyProvider = { "secret-key" },
+            ioDispatcher = dispatcher,
+            clockMs = { 50_000L },
+            cooldownMs = 0L,
+            transport = fakeTransport,
+        )
+
+        val generated = repo.generateMood("Football match between Poland and Ireland", AnchorId.COUCH).getOrThrow()
+
+        // Couch facing South, bulbs scrambled in list with misleading u_x values.
+        val profile = AnchorProfile(
+            id = AnchorId.COUCH,
+            forwardHeading = Vec3(0f, -1f, 0f),
+            targets = listOf(
+                LightTarget("MAC_CENTER", "C", directionVector = Vec3(0f, -0.35f, 0.94f).normalized(), coordinate = BulbCoordinate(0.20f, 0.8f)),
+                LightTarget("MAC_RIGHT", "R", directionVector = Vec3(-0.70f, -0.70f, 0.1f).normalized(), coordinate = BulbCoordinate(0.45f, 0.4f)),
+                LightTarget("MAC_LEFT", "L", directionVector = Vec3(0.70f, -0.70f, 0.1f).normalized(), coordinate = BulbCoordinate(0.90f, 0.4f)),
+            ),
+        )
+
+        val mapped = MoodSpatialMapper.mapToRoom(generated, profile, "Poland vs Ireland")
+        assertEquals(listOf("MAC_LEFT", "MAC_CENTER", "MAC_RIGHT"), mapped.scene.assignments.map { it.hueLightId })
+        assertEquals(listOf("left", "center", "right"), mapped.scene.assignments.map { it.areaTag })
+        assertEquals(listOf("#DC143C", "#FFFFFF", "#169B62"), mapped.scene.assignments.map { it.hex })
+    }
+
+    @Test
+    fun `every assigned bulb hex is synced into palette_hex and rendered identically on CyclicPalette`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fakeTransport = object : MoodGeneratorRepository.GeminiHttpTransport {
+            var step = 0
+            override fun postJson(url: String, apiKey: String, jsonBody: String): MoodGeneratorRepository.HttpResult {
+                step++
+                return if (step == 1) {
+                    stage1OkResult("Three Distinct Colors", "Pure blue, magenta, and yellow triad.")
+                } else {
+                    // Simulate Gemini discrepancy: palette_hex lacks Blue #0000FF / Yellow #FFFF00 that assignments reference.
+                    val mismatchedJson = JSONObject.quote(
+                        """
+                        {
+                          "title": "Three Distinct Colors",
+                          "palette_hex": ["#FF00FF", "#FF5A36", "#FFB347"],
+                          "assignments": [
+                            {"area": "Left", "palette_index": 0, "hex": "#0000FF", "brightness": 90},
+                            {"area": "Center", "palette_index": 1, "hex": "#FF00FF", "brightness": 90},
+                            {"area": "Right", "palette_index": 2, "hex": "#FFFF00", "brightness": 90}
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                    MoodGeneratorRepository.HttpResult(
+                        statusCode = 200,
+                        latencyMs = 110L,
+                        body = """{"candidates":[{"content":{"parts":[{"thought":false,"text":$mismatchedJson}]}}]}""",
+                    )
+                }
+            }
+        }
+
+        val repo = MoodGeneratorRepository(
+            apiKeyProvider = { "secret-key" },
+            ioDispatcher = dispatcher,
+            clockMs = { 70_000L },
+            cooldownMs = 0L,
+            transport = fakeTransport,
+        )
+
+        val generated = repo.generateMood("Three Distinct Colors", AnchorId.COUCH).getOrThrow()
+        assertEquals(listOf("#0000FF", "#FF00FF", "#FFFF00"), generated.paletteHex)
+        for (a in generated.assignments) {
+            assertEquals(a.hex, generated.paletteHex[a.paletteIndex])
+            assertTrue(generated.paletteHex.contains(a.hex))
+        }
+
+        val palette = CyclicPalette(title = generated.title, paletteHex = generated.paletteHex, id = "unique-triad")
+        assertEquals("#0000FF", palette.sampleRgb(0f).toHex())
+        assertEquals("#FF00FF", palette.sampleRgb(1f / 3f).toHex())
+        assertEquals("#FFFF00", palette.sampleRgb(2f / 3f).toHex())
+    }
+
+    @Test
+    fun `saveMappedLayout keeps fixed 12 4 8 ring spacing for 3-stop and 5-stop moods without drifting to 12-3-6 or 9-12-3`() {
+        val baseProfile = DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
+        val leftId = baseProfile.targets[0].id
+        val centerId = baseProfile.targets[1].id
+        val rightId = baseProfile.targets[2].id
+
+        val moods = listOf(
+            GeneratedMood(
+                title = "Three Distinct Colors",
+                sceneDescription = "Red, yellow, blue triad.",
+                paletteHex = listOf("#FF0000", "#FFFF00", "#0000FF"),
+                assignments = listOf(
+                    GeneratedAreaAssignment("Left", paletteIndex = 0, hex = "#FF0000", brightness = 90),
+                    GeneratedAreaAssignment("Center", paletteIndex = 1, hex = "#FFFF00", brightness = 90),
+                    GeneratedAreaAssignment("Right", paletteIndex = 2, hex = "#0000FF", brightness = 90),
+                ),
+            ),
+            GeneratedMood(
+                title = "Poland vs Ireland Match",
+                sceneDescription = "Red, white, green, white, orange.",
+                paletteHex = listOf("#DC143C", "#FFFFFF", "#169B62", "#FFFFFF", "#FF8800"),
+                assignments = listOf(
+                    GeneratedAreaAssignment("Left", paletteIndex = 0, hex = "#DC143C", brightness = 85),
+                    GeneratedAreaAssignment("Center", paletteIndex = 1, hex = "#FFFFFF", brightness = 100),
+                    GeneratedAreaAssignment("Right", paletteIndex = 2, hex = "#169B62", brightness = 85),
+                ),
+            ),
+        )
+
+        for (mood in moods) {
+            val mapped = MoodSpatialMapper.mapToRoom(mood, baseProfile, mood.title)
+            val generatedProfile = baseProfile.copy(
+                targets = baseProfile.targets.map { t ->
+                    t.copy(pinnedPaletteOffset = mapped.pinnedOffsetsByTargetId.getValue(t.id))
+                },
+            )
+
+            // Simulate user pressing Save Layout after adjusting dots inside their L / C / R zones.
+            val savedSameZones = MoodSpatialMapper.applyMappedLayout(
+                profile = generatedProfile,
+                coordinatesById = mapOf(
+                    leftId to BulbCoordinate(0.12f, 0.50f),
+                    centerId to BulbCoordinate(0.50f, 0.82f),
+                    rightId to BulbCoordinate(0.88f, 0.48f),
+                ),
+            )
+
+            val savedById = savedSameZones.targets.associateBy { it.id }
+            assertEquals(0.0f, savedById.getValue(leftId).pinnedPaletteOffset!!, 1e-5f)
+            assertEquals(1f / 3f, savedById.getValue(centerId).pinnedPaletteOffset!!, 1e-5f)
+            assertEquals(2f / 3f, savedById.getValue(rightId).pinnedPaletteOffset!!, 1e-5f)
+
+            val zonedAfterSave = MoodSpatialMapper.assignZonesViewerRelative(savedSameZones)
+            val centerOffset = CyclicPalette.resolveCenterOffset(zonedAfterSave)
+            val pins = CyclicPalette.computePinAngles(zonedAfterSave, centerOffset).associateBy { it.zone }
+            assertEquals(-210f, pins.getValue("left").screenAngleDeg, 1e-3f)
+            assertEquals(-90f, pins.getValue("center").screenAngleDeg, 1e-3f)
+            assertEquals(30f, pins.getValue("right").screenAngleDeg, 1e-3f)
+
+            // Verify 3D projection also keeps fixed 12 / 4 / 8 spacing instead of reverting to 0.75/0/0.25.
+            val projectedAfterSave = DefaultProfiles.withProjectedCoordinates(savedSameZones)
+            assertEquals(
+                listOf(0.0f, 1f / 3f, 2f / 3f),
+                projectedAfterSave.targets.map { it.pinnedPaletteOffset!! },
+            )
+
+            // If slots ARE reordered across L/R columns, offsets update via fixed 12 / 4 / 8 (not 12/3/6 or 9/12/3).
+            val swappedSlots = MoodSpatialMapper.applyMappedLayout(
+                profile = savedSameZones,
+                coordinatesById = mapOf(
+                    leftId to BulbCoordinate(0.86f, 0.45f),   // moved to Right
+                    centerId to BulbCoordinate(0.50f, 0.80f), // stays Center
+                    rightId to BulbCoordinate(0.14f, 0.45f),  // moved to Left
+                ),
+            )
+            val swappedById = swappedSlots.targets.associateBy { it.id }
+            assertEquals("right", swappedById.getValue(leftId).areaTag)
+            assertEquals("left", swappedById.getValue(rightId).areaTag)
+            assertEquals(0.0f, swappedById.getValue(rightId).pinnedPaletteOffset!!, 1e-5f)
+            assertEquals(1f / 3f, swappedById.getValue(centerId).pinnedPaletteOffset!!, 1e-5f)
+            assertEquals(2f / 3f, swappedById.getValue(leftId).pinnedPaletteOffset!!, 1e-5f)
+        }
     }
 }

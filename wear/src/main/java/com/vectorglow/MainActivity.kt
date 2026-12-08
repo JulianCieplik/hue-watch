@@ -127,7 +127,6 @@ class MainActivity : ComponentActivity() {
                             when (page) {
                                 0 -> AimingScreen(
                                     uiState = uiState,
-                                    onToggleAnchor = viewModel::setActiveAnchor,
                                     onCenterTap = viewModel::onAimingScreenTap,
                                     onSelectDemoBulb = viewModel::setDemoAimAngle,
                                     onAdjustBrightness = viewModel::nudgeDemoPitch,
@@ -142,7 +141,6 @@ class MainActivity : ComponentActivity() {
                                     uiState = uiState,
                                     isPageActive = pagerState.currentPage == 1,
                                     onRotateDelta = viewModel::rotatePaletteByDelta,
-                                    onToggleAnchor = viewModel::setActiveAnchor,
                                     onTogglePinMode = viewModel::togglePalettePinMode,
                                     onSelectTarget = viewModel::selectPaletteTarget,
                                     onCycleScenePreset = viewModel::selectScenePreset,
@@ -152,7 +150,6 @@ class MainActivity : ComponentActivity() {
                                 )
                                 2 -> BulbMapperScreen(
                                     uiState = uiState,
-                                    onToggleAnchor = viewModel::setActiveAnchor,
                                     onPulseBulb = viewModel::pulseBulb,
                                     onZoneCrossedHaptic = viewModel::onMapperZoneCrossed,
                                     onSaveLayout = viewModel::saveMappedLayout,
@@ -160,7 +157,6 @@ class MainActivity : ComponentActivity() {
                                 3 -> CalibrationScreen(
                                     uiState = uiState,
                                     hasBlePermissions = hasBlePermissions,
-                                    onSelectAnchor = viewModel::setActiveAnchor,
                                     onSelectAxis = viewModel::setForearmAxis,
                                     onSelectTarget = viewModel::selectCalibrationTarget,
                                     onPulseIdentify = viewModel::pulseSelectedCalibrationBulb,

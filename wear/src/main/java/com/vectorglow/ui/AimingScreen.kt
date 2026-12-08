@@ -24,7 +24,6 @@ import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
-import com.vectorglow.data.model.AnchorId
 import com.vectorglow.domain.gesture.GestureMode
 import com.vectorglow.ui.components.SpatialDotMap
 import com.vectorglow.ui.theme.NightPalette
@@ -33,7 +32,6 @@ import kotlin.math.roundToInt
 @Composable
 fun AimingScreen(
     uiState: VectorGlowUiState,
-    onToggleAnchor: (AnchorId) -> Unit,
     onCenterTap: () -> Unit,
     onSelectDemoBulb: (String) -> Unit,
     onAdjustBrightness: (Float) -> Unit,
@@ -65,25 +63,21 @@ fun AimingScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top bar: BED / COUCH anchor selector + transport badge
+            // Top bar: COUCH mode badge + transport badge
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AnchorId.entries.forEach { anchor ->
-                    val selected = anchor == uiState.settings.activeAnchor
-                    Text(
-                        text = anchor.name,
-                        fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                        color = if (selected) NightPalette.Black else NightPalette.DimText,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) NightPalette.SoftAmber else NightPalette.SurfaceDark)
-                            .clickable { onToggleAnchor(anchor) }
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
+                Text(
+                    text = "COUCH",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = NightPalette.Black,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(NightPalette.SoftAmber)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
                 Text(
                     text = if (uiState.useBleHardware) "BLE" else "SIM",
                     fontSize = 9.sp,
@@ -130,8 +124,7 @@ fun AimingScreen(
                     }
                     GestureMode.DIMMING -> {
                         val pct = ((uiState.gesture.targetBrightness ?: 0f) * 100f).roundToInt()
-                        val nightTag = if (uiState.gesture.bedNightSafeActivated) " 1%BED" else ""
-                        "DIM ${lockedTarget?.name.orEmpty()} $pct%$nightTag$pulseTag"
+                        "DIM ${lockedTarget?.name.orEmpty()} $pct%$pulseTag"
                     }
                     GestureMode.PAUSED -> if (uiState.gesture.resumeProgress > 0f) {
                         "RESUMING ${(uiState.gesture.resumeProgress * 100f).roundToInt()}%"

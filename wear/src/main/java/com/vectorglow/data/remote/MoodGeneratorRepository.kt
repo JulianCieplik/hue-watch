@@ -4,16 +4,20 @@ import android.util.Log
 import com.vectorglow.BuildConfig
 import com.vectorglow.data.model.AnchorId
 import com.vectorglow.data.model.AnchorProfile
+import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.LightAssignment
 import com.vectorglow.data.model.LightState
 import com.vectorglow.data.model.LightTarget
 import com.vectorglow.data.model.MoodScene
+import com.vectorglow.data.model.Vec3
 import com.vectorglow.domain.animation.ColorSpace
+import com.vectorglow.domain.animation.CyclicPalette
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -164,19 +168,49 @@ object MoodGenerationValidator {
             throw MoodGenerationException.InvalidResponse("Stage 2 returned no valid #RRGGBB colors in palette_hex")
         }
 
+        val syncedPalette = validPalette.toMutableList()
+        val claimedByIndex = mutableMapOf<Int, String>()
+
         val resolvedAssignments = areas.mapIndexed { zoneIdx, zone ->
+            // Match strictly by normalized area name, never by raw JSON array index.
             val match = rawAssignments.firstOrNull {
                 it.area.trim().equals(zone, ignoreCase = true)
-            } ?: rawAssignments.getOrNull(zoneIdx)
+            }
 
             val rawHexNormalized = normalizeHexOrNull(match?.hex)
-            val fallbackIdx = (zoneIdx % validPalette.size)
-            val resolvedIndex = when {
-                match?.paletteIndex != null -> match.paletteIndex.coerceIn(0, validPalette.lastIndex)
-                rawHexNormalized != null -> validPalette.indexOf(rawHexNormalized).takeIf { it >= 0 } ?: fallbackIdx
+            val fallbackIdx = (zoneIdx % syncedPalette.size)
+            val candidateIndex = when {
+                match?.paletteIndex != null -> match.paletteIndex.coerceIn(0, syncedPalette.lastIndex)
+                rawHexNormalized != null -> syncedPalette.indexOf(rawHexNormalized).takeIf { it >= 0 } ?: fallbackIdx
                 else -> fallbackIdx
             }
-            val resolvedHex = rawHexNormalized ?: validPalette[resolvedIndex]
+            val resolvedHex = rawHexNormalized ?: syncedPalette[candidateIndex]
+
+            val existingClaim = claimedByIndex[candidateIndex]
+            val existingSameColorIdx = syncedPalette.indices.firstOrNull { idx ->
+                syncedPalette[idx] == resolvedHex &&
+                    (claimedByIndex[idx] == null || claimedByIndex[idx] == resolvedHex)
+            }
+            val firstUnclaimedIdx = syncedPalette.indices.firstOrNull { idx -> idx !in claimedByIndex }
+
+            // Guarantee palette_hex[palette_index] == assignment.hex so every bulb color exists on the ring.
+            val resolvedIndex = when {
+                existingClaim == null || existingClaim == resolvedHex -> {
+                    syncedPalette[candidateIndex] = resolvedHex
+                    candidateIndex
+                }
+                existingSameColorIdx != null -> existingSameColorIdx
+                firstUnclaimedIdx != null -> {
+                    syncedPalette[firstUnclaimedIdx] = resolvedHex
+                    firstUnclaimedIdx
+                }
+                else -> {
+                    syncedPalette.add(resolvedHex)
+                    syncedPalette.lastIndex
+                }
+            }
+            claimedByIndex[resolvedIndex] = resolvedHex
+
             val clampedBrightness = (match?.brightness ?: 70).coerceIn(1, 100)
 
             GeneratedAreaAssignment(
@@ -190,25 +224,24 @@ object MoodGenerationValidator {
         return GeneratedMood(
             title = rawTitle.trim().ifBlank { stage1.title },
             sceneDescription = stage1.sceneDescription,
-            paletteHex = validPalette,
+            paletteHex = syncedPalette,
             assignments = resolvedAssignments,
         )
     }
 }
 
+data class ZonedLightTarget(
+    val target: LightTarget,
+    val zone: String,
+    val yawRad: Float,
+)
+
 /**
  * Pure Kotlin mapper from `Left` / `Center` / `Right` mood assignments to the user's calibrated
- * physical Hue MAC targets sorted by ascending `u_x`.
+ * physical Hue MAC targets ordered by viewer-relative horizontal yaw angle around the active
+ * anchor's forward heading.
  */
 object MoodSpatialMapper {
-
-    fun sortTargetsByAscendingUx(targets: List<LightTarget>): List<LightTarget> =
-        targets
-            .withIndex()
-            .sortedBy { (index, target) ->
-                target.coordinate?.uX ?: DefaultProfiles.presetZoneCoordinate(index).uX
-            }
-            .map { it.value }
 
     fun zonesForTargetCount(count: Int): List<String> = when {
         count <= 1 -> listOf("Center")
@@ -216,26 +249,135 @@ object MoodSpatialMapper {
         else -> listOf("Left", "Center", "Right")
     }
 
+    /**
+     * Resolves the horizontal forward unit vector in ENU coordinates for [profile], using
+     * `profile.forwardHeading` when provided or inferring the horizontal centroid of non-vertical
+     * calibrated targets otherwise (falling back to ENU North `(0, 1, 0)`).
+     */
+    fun computeForwardHeading(profile: AnchorProfile): Vec3 {
+        val explicit = profile.forwardHeading?.let { Vec3(it.x, it.y, 0f) }
+        if (explicit != null && explicit.norm() >= 1e-4f) {
+            return explicit.normalized()
+        }
+        var sx = 0f
+        var sy = 0f
+        var count = 0
+        for (target in profile.targets) {
+            val horiz = Vec3(target.directionVector.x, target.directionVector.y, 0f)
+            if (horiz.norm() >= 0.08f) {
+                val unit = horiz.normalized()
+                sx += unit.x
+                sy += unit.y
+                count++
+            }
+        }
+        val avg = Vec3(sx, sy, 0f)
+        return if (count > 0 && avg.norm() >= 1e-4f) avg.normalized() else Vec3(0f, 1f, 0f)
+    }
+
+    /**
+     * Computes signed horizontal yaw in radians (`[-pi, +pi]`) relative to [forwardHorizontal]:
+     * negative values lie to the viewer's Left, zero dead ahead, positive to the viewer's Right.
+     */
+    fun viewerRelativeYawRad(
+        directionVector: Vec3,
+        forwardHorizontal: Vec3,
+        rightHorizontal: Vec3 = (forwardHorizontal cross Vec3.WORLD_UP_ENU).normalized(),
+    ): Float {
+        val horiz = Vec3(directionVector.x, directionVector.y, 0f)
+        if (horiz.norm() < 1e-4f) return 0f
+        val dir = horiz.normalized()
+        val rightProj = dir dot rightHorizontal
+        val forwardProj = dir dot forwardHorizontal
+        return atan2(rightProj.toDouble(), forwardProj.toDouble()).toFloat()
+    }
+
+    private data class IndexedYaw(
+        val originalIndex: Int,
+        val target: LightTarget,
+        val yawRad: Float,
+    )
+
+    /**
+     * Single source of truth for ordering calibrated targets `[Left, Center, Right]` from the
+     * viewer's perspective regardless of room compass heading or bulb vertical pitch.
+     */
+    fun assignZonesViewerRelative(profile: AnchorProfile): List<ZonedLightTarget> {
+        if (profile.targets.isEmpty()) return emptyList()
+        val forward = computeForwardHeading(profile)
+        val right = (forward cross Vec3.WORLD_UP_ENU).normalized()
+        val sorted = profile.targets.mapIndexed { idx, target ->
+            IndexedYaw(
+                originalIndex = idx,
+                target = target,
+                yawRad = viewerRelativeYawRad(target.directionVector, forward, right),
+            )
+        }.sortedWith(compareBy<IndexedYaw> { it.yawRad }.thenBy { it.originalIndex })
+
+        val zoneOrder = zonesForTargetCount(sorted.size)
+        return sorted.mapIndexed { idx, item ->
+            ZonedLightTarget(
+                target = item.target,
+                zone = (zoneOrder.getOrNull(idx) ?: "Center").lowercase(),
+                yawRad = item.yawRad,
+            )
+        }
+    }
+
+    fun sortTargetsViewerRelative(profile: AnchorProfile): List<LightTarget> =
+        assignZonesViewerRelative(profile).map { it.target }
+
+    /**
+     * Applies 2D Map Lights coordinates cleanly while keeping all 3 bulbs anchored to the fixed
+     * 12 / 4 / 8 (`0.0`, `1/3`, `2/3` = 120-degree) ring positions.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun applyMappedLayout(
+        profile: AnchorProfile,
+        coordinatesById: Map<String, BulbCoordinate>,
+        paletteStopCount: Int = 3,
+    ): AnchorProfile {
+        val updatedTargets = profile.targets.mapIndexed { idx, target ->
+            val raw = coordinatesById[target.id]
+                ?: target.coordinate
+                ?: DefaultProfiles.presetZoneCoordinate(idx)
+            val clampedCoord = BulbCoordinate(
+                uX = raw.uX.coerceIn(0.05f, 0.95f),
+                wY = raw.wY.coerceIn(0.10f, 0.90f),
+            )
+            val newZone = DefaultProfiles.areaTagForUx(clampedCoord.uX)
+            target.copy(
+                coordinate = clampedCoord,
+                areaTag = newZone,
+                name = DefaultProfiles.displayNameForUx(clampedCoord.uX),
+                pinnedPaletteOffset = CyclicPalette.defaultPinOffsetForZone(newZone),
+            )
+        }
+        return profile.copy(targets = updatedTargets)
+    }
+
     fun mapToRoom(
         generated: GeneratedMood,
         activeProfile: AnchorProfile,
         transcript: String,
     ): MappedGeneratedMood {
-        val sortedTargets = sortTargetsByAscendingUx(activeProfile.targets)
+        val zonedTargets = assignZonesViewerRelative(activeProfile)
         val paletteSize = generated.paletteHex.size.coerceAtLeast(1)
         val assignmentsByArea = generated.assignments.associateBy { it.area.trim().lowercase() }
-        val zoneOrder = zonesForTargetCount(sortedTargets.size)
 
         val lightAssignments = mutableListOf<LightAssignment>()
         val pinnedOffsets = linkedMapOf<String, Float>()
         val targetStates = linkedMapOf<String, LightState>()
+        val assignedHexByZone = linkedMapOf<String, String>()
+        val claimedPaletteIndices = mutableSetOf<Int>()
 
-        sortedTargets.forEachIndexed { index, target ->
-            val zoneName = zoneOrder.getOrNull(index) ?: "Center"
-            val areaAssignment = assignmentsByArea[zoneName.lowercase()]
-                ?: generated.assignments.getOrNull(index)
+        zonedTargets.forEachIndexed { index, zoned ->
+            val target = zoned.target
+            val zoneName = zoned.zone
+            // Match Gemini assignments strictly by normalized area ("left", "center", "right").
+            val areaAssignment = assignmentsByArea[zoneName]
                 ?: GeneratedAreaAssignment(
-                    area = zoneName,
+                    area = zoneName.replaceFirstChar { it.uppercase() },
                     paletteIndex = index % paletteSize,
                     hex = generated.paletteHex[index % paletteSize],
                     brightness = 70,
@@ -244,17 +386,20 @@ object MoodSpatialMapper {
             val coercedIndex = areaAssignment.paletteIndex.coerceIn(0, paletteSize - 1)
             val normalizedHex = MoodGenerationValidator.normalizeHexOrNull(areaAssignment.hex)
                 ?: generated.paletteHex[coercedIndex]
+            claimedPaletteIndices += coercedIndex
+            assignedHexByZone[zoneName] = normalizedHex
+
             val brightnessFraction = (areaAssignment.brightness.coerceIn(1, 100) / 100f).coerceIn(0.01f, 1f)
             val cieXy = ColorSpace.hexToCieXy(normalizedHex)
 
             lightAssignments += LightAssignment(
                 hueLightId = target.id,
-                areaTag = zoneName.lowercase(),
+                areaTag = zoneName,
                 hex = normalizedHex,
                 brightness = brightnessFraction,
                 isOn = true,
             )
-            pinnedOffsets[target.id] = coercedIndex.toFloat() / paletteSize.toFloat()
+            pinnedOffsets[target.id] = CyclicPalette.defaultPinOffsetForZone(zoneName)
             targetStates[target.id] = LightState(
                 isOn = true,
                 brightness = brightnessFraction,
@@ -263,11 +408,21 @@ object MoodSpatialMapper {
             )
         }
 
+        // Order palette stops so Left sits at 8:00 (0), Center at 12:00 (1/3), Right at 4:00 (2/3),
+        // followed by any extra stops generated for wheel rotation.
+        val primaryZoneHexes = zonedTargets.mapNotNull { assignedHexByZone[it.zone] }
+        val extraPaletteHexes = generated.paletteHex.filterIndexed { idx, _ -> idx !in claimedPaletteIndices }
+        val alignedPaletteHex = if (primaryZoneHexes.isNotEmpty()) {
+            primaryZoneHexes + extraPaletteHexes
+        } else {
+            generated.paletteHex
+        }
+
         val scene = MoodScene(
             title = generated.title,
-            paletteHex = generated.paletteHex,
+            paletteHex = alignedPaletteHex,
             assignments = lightAssignments,
-            anchorProfile = activeProfile.id,
+            anchorProfile = AnchorId.COUCH,
             transcript = transcript.trim(),
         )
         return MappedGeneratedMood(
@@ -826,18 +981,17 @@ class MoodGeneratorRepository(
         }
 
         private val STAGE1_SYSTEM_INSTRUCTION = """
-            You are a creative visual director and lighting concept designer. Given a user's spoken lighting request and room posture (`BED` or `COUCH`):
+            You are a creative visual director and lighting concept designer. Given a user's spoken lighting request for their COUCH living room setup:
             1. Produce a short, clean `title` (2-5 words) that stays close to the user's original words.
             2. Identify the most important visual or symbolic aspect of the request and write a concise `scene_description` (2-3 sentences):
                - For atmospheric, nature, or mood prompts (e.g., seasons, places, emotions), paint the sky/ambient light, natural or architectural elements, and color nuances (e.g., soft pastels, golden hour, deep twilight).
                - For events, sports matches, countries, teams, holidays, or named themes (e.g., a football match between two nations), explicitly call out the iconic colors and stripe/pattern order of the relevant flags, jerseys, or symbols first before adding ambient context.
-            3. If `profile` is `BED`, lean toward calmer, lower-glare evening interpretations unless the user explicitly asks for bright daylight or an energetic event.
         """.trimIndent()
 
         private val STAGE2_SYSTEM_INSTRUCTION = """
             You are a master painter and architectural lighting colorist skilled in color theory, complementary/analogous/split-complementary harmonies, flag/team color fidelity, and Philips Hue RGB LED rendering (Gamut C).
 
-            Given a scene title, visual description, posture (`BED` or `COUCH`), and the user's spatial room zones (`Left`, `Center`, `Right`):
+            Given a scene title, visual description, COUCH room anchor, and the user's spatial room zones (`Left`, `Center`, `Right`):
             1. Compose an ordered cyclic `palette_hex` array of 3 to 6 valid `#RRGGBB` colors:
                - For atmospheric moods, order stops smoothly so adjacent hues blend harmoniously around the watch's rotating color wheel.
                - For symbolic/flag motifs, preserve the full recognizable color sequence in order (repeating a separator color such as `#FFFFFF` when part of flag stripes so rotating the wheel cycles cleanly across all team/flag colors).
@@ -845,7 +999,6 @@ class MoodGeneratorRepository(
             3. Preselect one color from `palette_hex` (referencing its exact `palette_index` and `hex`) plus a `brightness` (`1..100`) for each zone in `assignments` (`Left`, `Center`, `Right`):
                - When `palette_hex` has more colors than physical lamps (e.g., 5 palette stops for 3 lamps), choose the 3 most iconic and spatially balanced colors for the initial room view while leaving the remaining colors in `palette_hex` for wheel rotation.
                - Place the focal/bridge hue on `Center` and harmonizing or contrasting accents on `Left` and `Right`.
-            4. If `profile` is `BED`, keep brightness in a comfortable night-safe range (`15..65`) unless the scene explicitly demands bright daylight or energetic event lighting.
         """.trimIndent()
     }
 }

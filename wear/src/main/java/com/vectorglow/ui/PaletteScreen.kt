@@ -58,34 +58,34 @@ import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
-import com.vectorglow.data.model.AnchorId
 import com.vectorglow.data.model.BulbCoordinate
-import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.remote.MoodGenerationPhase
+import com.vectorglow.data.remote.MoodSpatialMapper
 import com.vectorglow.domain.animation.ColorSpace
+import com.vectorglow.domain.animation.CyclicPalette
 import com.vectorglow.domain.math.VectorMath
 import com.vectorglow.ui.theme.NightPalette
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 import kotlinx.coroutines.yield
 
 /**
  * Screen 1: **Voice Mood & Color Ring**
  *
- * Displays the active anchor (`COUCH` / `BED`), current or generated mood title / status, front
- * mood room view with 3 bulbs mapped to Left / Above-Center / Right, a Speak Bubble button
- * launching native `RecognizerIntent.ACTION_RECOGNIZE_SPEECH` into Gemini two-stage generation,
- * and the rotating outer color ring controlled by Watch 7 bezel (`onRotaryScrollEvent`), outer-ring
- * tap, or outer-ring drag without blocking `HorizontalPager` swipes across the center.
+ * Displays the active COUCH mood title / status, front room view with 3 bulbs mapped to Left /
+ * Above-Center / Right, a Speak Bubble button launching native `RecognizerIntent.ACTION_RECOGNIZE_SPEECH`
+ * into Gemini two-stage generation, and the rotating outer color ring with stationary 12 / 4 / 8
+ * sampling markers controlled by Watch 7 bezel (`onRotaryScrollEvent`), outer-ring tap, or drag.
  */
 @Composable
 fun PaletteScreen(
     uiState: VectorGlowUiState,
     isPageActive: Boolean,
     onRotateDelta: (Float) -> Unit,
-    onToggleAnchor: (AnchorId) -> Unit,
     onTogglePinMode: () -> Unit,
     onSelectTarget: (String) -> Unit,
     onCycleScenePreset: (MoodScene) -> Unit,
@@ -95,7 +95,7 @@ fun PaletteScreen(
 ) {
     val focusRequester = remember { FocusRequester() }
     val palette = uiState.activePalette
-    val targets = uiState.activeProfile.targets.take(3)
+    val activeProfile = uiState.activeProfile
     val generationPhase = uiState.moodGenerationPhase
     val isGenerating = generationPhase == MoodGenerationPhase.PAINTING ||
         generationPhase == MoodGenerationPhase.MIXING
@@ -130,21 +130,29 @@ fun PaletteScreen(
         }
     }
 
-    val ringColors = remember(palette, uiState.paletteOffset) {
-        val sampleSteps = 28
-        (0..sampleSteps).map { i ->
-            val t = VectorMath.wrapUnit((i.toFloat() / sampleSteps) + uiState.paletteOffset)
-            Color(palette.sampleRgb(t).toArgbInt())
-        }
+    val ringStops = remember(palette.id, palette.colors, palette.stopPositions) {
+        palette.buildSectorColorStops().map { (pos, rgb) -> pos to Color(rgb.toArgbInt()) }
+    }
+    val ringBrush = remember(palette.id, palette.colors, palette.stopPositions) {
+        Brush.sweepGradient(*ringStops.toTypedArray())
+    }
+    val zonedTargets = remember(activeProfile) {
+        MoodSpatialMapper.assignZonesViewerRelative(activeProfile).take(3)
+    }
+    val centerOffset = CyclicPalette.PIN_OFFSET_CENTER
+    val pinAngles = remember(zonedTargets) {
+        CyclicPalette.computePinAngles(zonedTargets)
     }
 
     val scenes = uiState.settings.savedScenes
-    val nextScene = remember(scenes, palette.title) {
-        val idx = scenes.indexOfFirst { it.title == palette.title }
-        scenes.getOrNull((idx + 1).mod(scenes.size.coerceAtLeast(1)))
+    val nextScene = remember(scenes, palette.id, palette.title) {
+        if (scenes.isEmpty()) {
+            null
+        } else {
+            val idx = scenes.indexOfFirst { it.title == palette.title }
+            scenes.getOrNull((idx + 1).mod(scenes.size))
+        }
     }
-
-    val nextAnchor = if (uiState.settings.activeAnchor == AnchorId.COUCH) AnchorId.BED else AnchorId.COUCH
 
     ScreenScaffold(
         timeText = { TimeText() },
@@ -217,7 +225,7 @@ fun PaletteScreen(
                                 var diff = angle - lastAngle
                                 if (diff > PI) diff -= (2.0 * PI).toFloat()
                                 if (diff < -PI) diff += (2.0 * PI).toFloat()
-                                onRotateDelta(diff / (2.0 * PI).toFloat())
+                                onRotateDelta(-diff / (2.0 * PI).toFloat())
                                 lastAngle = angle
                                 change.consume()
                             }
@@ -234,35 +242,61 @@ fun PaletteScreen(
             ) {
                 val radius = size.minDimension / 2f - 8.dp.toPx()
                 val center = Offset(size.width / 2f, size.height / 2f)
+                val ringCanvasAngleDeg = CyclicPalette.computeCanvasRotationDeg(
+                    centerOffset = centerOffset,
+                    ringRotation = uiState.paletteOffset,
+                )
 
-                rotate(degrees = -90f, pivot = center) {
+                rotate(degrees = ringCanvasAngleDeg, pivot = center) {
                     drawCircle(
-                        brush = Brush.sweepGradient(colors = ringColors, center = center),
+                        brush = ringBrush,
                         radius = radius,
                         center = center,
                         alpha = 0.28f,
                         style = Stroke(width = 16.dp.toPx(), cap = StrokeCap.Round),
                     )
                     drawCircle(
-                        brush = Brush.sweepGradient(colors = ringColors, center = center),
+                        brush = ringBrush,
                         radius = radius,
                         center = center,
                         style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round),
                     )
                 }
 
-                // 12 o'clock active color reticle dot
-                val activeColor = Color(palette.sampleRgb(uiState.paletteOffset).toArgbInt())
-                drawCircle(
-                    color = Color.White,
-                    radius = 4.5.dp.toPx(),
-                    center = Offset(center.x, center.y - radius),
-                )
-                drawCircle(
-                    color = activeColor,
-                    radius = 2.5.dp.toPx(),
-                    center = Offset(center.x, center.y - radius),
-                )
+                // 3 stationary 12 / 4 / 8 sampling tick marks + live matched color dots
+                for (pin in pinAngles) {
+                    val rad = pin.screenAngleDeg * (PI / 180.0)
+                    val cosA = cos(rad).toFloat()
+                    val sinA = sin(rad).toFloat()
+                    val isCenter = pin.zone == "center"
+                    val innerR = radius - (if (isCenter) 6f else 4.5f).dp.toPx()
+                    val outerR = radius + (if (isCenter) 6f else 4.5f).dp.toPx()
+                    drawLine(
+                        color = Color.White.copy(alpha = if (isCenter) 0.92f else 0.78f),
+                        start = Offset(center.x + innerR * cosA, center.y + innerR * sinA),
+                        end = Offset(center.x + outerR * cosA, center.y + outerR * sinA),
+                        strokeWidth = (if (isCenter) 1.8f else 1.4f).dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                    val sampleColor = Color(
+                        palette.sampleRingColorAtScreenAngle(
+                            screenAngleDeg = pin.screenAngleDeg,
+                            centerOffset = centerOffset,
+                            ringRotation = uiState.paletteOffset,
+                        ).toArgbInt(),
+                    )
+                    val dotCenter = Offset(center.x + radius * cosA, center.y + radius * sinA)
+                    drawCircle(
+                        color = Color.White,
+                        radius = (if (isCenter) 4.2f else 3.2f).dp.toPx(),
+                        center = dotCenter,
+                    )
+                    drawCircle(
+                        color = sampleColor,
+                        radius = (if (isCenter) 2.4f else 1.8f).dp.toPx(),
+                        center = dotCenter,
+                    )
+                }
             }
 
             // Center Voice Mood & Front Room View
@@ -273,39 +307,22 @@ fun PaletteScreen(
                     .fillMaxSize()
                     .padding(horizontal = 32.dp, vertical = 22.dp),
             ) {
-                // Top: Anchor chip (COUCH / BED) + Mood title
+                // Top: Mode pill (ALL / 1-BULB) + Mood title / empty-state prompt
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = uiState.settings.activeAnchor.name,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = NightPalette.DimText,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(NightPalette.SurfaceDark)
-                                .border(1.dp, NightPalette.BorderHairline, RoundedCornerShape(10.dp))
-                                .clickable { onToggleAnchor(nextAnchor) }
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                        Text(
-                            text = if (uiState.palettePinMode == PalettePinMode.HARMONY_ROTATION) {
-                                "ALL"
-                            } else {
-                                "1-BULB"
-                            },
-                            fontSize = 8.sp,
-                            color = NightPalette.SoftAmber,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(NightPalette.SurfaceDark)
-                                .clickable { onTogglePinMode() }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
+                    Text(
+                        text = if (uiState.palettePinMode == PalettePinMode.HARMONY_ROTATION) {
+                            "ALL"
+                        } else {
+                            "1-BULB"
+                        },
+                        fontSize = 8.sp,
+                        color = NightPalette.SoftAmber,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(NightPalette.SurfaceDark)
+                            .clickable { onTogglePinMode() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
 
                     Spacer(modifier = Modifier.height(3.dp))
 
@@ -313,13 +330,15 @@ fun PaletteScreen(
                         MoodGenerationPhase.PAINTING -> "Painting..."
                         MoodGenerationPhase.MIXING -> "Mixing..."
                         MoodGenerationPhase.ERROR -> uiState.moodGenerationMessage ?: "Try again"
-                        MoodGenerationPhase.APPLIED, MoodGenerationPhase.IDLE -> palette.title
+                        MoodGenerationPhase.APPLIED -> palette.title
+                        MoodGenerationPhase.IDLE -> if (scenes.isEmpty()) "Tap mic to paint" else palette.title
                     }
                     val headerColor = when (generationPhase) {
                         MoodGenerationPhase.PAINTING -> NightPalette.SoftAmber
                         MoodGenerationPhase.MIXING -> Color(0xFF38BDF8)
                         MoodGenerationPhase.ERROR -> NightPalette.EmberRed
-                        MoodGenerationPhase.APPLIED, MoodGenerationPhase.IDLE -> Color.White
+                        MoodGenerationPhase.APPLIED -> Color.White
+                        MoodGenerationPhase.IDLE -> if (scenes.isEmpty()) NightPalette.DimText else Color.White
                     }
 
                     Text(
@@ -331,16 +350,15 @@ fun PaletteScreen(
                         textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = !isGenerating) {
+                        modifier = Modifier.clickable(enabled = !isGenerating && nextScene != null) {
                             if (nextScene != null) onCycleScenePreset(nextScene)
                         },
                     )
                 }
 
-                // Middle: Front Mood View — room outline with couch/bed and 3 mapped bulbs (L, C-above, R)
+                // Middle: Front Mood View — COUCH room outline and 3 mapped bulbs (L, C-above, R)
                 FrontMoodRoomView(
-                    anchorId = uiState.settings.activeAnchor,
-                    targets = targets,
+                    zonedTargets = zonedTargets,
                     uiState = uiState,
                     onSelectTarget = onSelectTarget,
                     modifier = Modifier
@@ -437,35 +455,30 @@ fun PaletteScreen(
 
 @Composable
 private fun FrontMoodRoomView(
-    anchorId: AnchorId,
-    targets: List<com.vectorglow.data.model.LightTarget>,
+    zonedTargets: List<com.vectorglow.data.remote.ZonedLightTarget>,
     uiState: VectorGlowUiState,
     onSelectTarget: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // Map each bulb directly into its mapped L / C / R zone from the 2D Drag-Mapper so dragging
-    // a bulb between L, C, and R moves it to Left, Above-Couch/Bed, or Right in the Front Mood View.
-    val positionedSlots = remember(targets) {
-        val grouped = targets.mapIndexed { index, target ->
-            val coord = target.coordinate ?: DefaultProfiles.presetZoneCoordinate(index)
-            target to DefaultProfiles.areaTagForUx(coord.uX)
-        }
+    // Render the 3 middle dots from the exact same viewer-relative [Left, Center, Right] order
+    // and intended/applied color mapping sent to BleLightController.
+    val positionedSlots = remember(zonedTargets) {
         val counts = mutableMapOf<String, Int>()
         val seen = mutableMapOf<String, Int>()
-        grouped.forEach { (_, zone) -> counts[zone] = (counts[zone] ?: 0) + 1 }
+        zonedTargets.forEach { zoned -> counts[zoned.zone] = (counts[zoned.zone] ?: 0) + 1 }
 
-        grouped.map { (target, zone) ->
-            val idxInZone = seen[zone] ?: 0
-            seen[zone] = idxInZone + 1
-            val totalInZone = counts[zone] ?: 1
+        zonedTargets.map { zoned ->
+            val idxInZone = seen[zoned.zone] ?: 0
+            seen[zoned.zone] = idxInZone + 1
+            val totalInZone = counts[zoned.zone] ?: 1
             val stagger = if (totalInZone <= 1) 0f else (idxInZone - (totalInZone - 1) / 2f) * 0.14f
 
-            val slotCoord = when (zone) {
+            val slotCoord = when (zoned.zone) {
                 "left" -> BulbCoordinate(0.14f, (0.54f + stagger).coerceIn(0.24f, 0.82f))
                 "right" -> BulbCoordinate(0.86f, (0.54f + stagger).coerceIn(0.24f, 0.82f))
                 else -> BulbCoordinate((0.50f + stagger).coerceIn(0.28f, 0.72f), 0.22f)
             }
-            target to slotCoord
+            zoned.target to slotCoord
         }
     }
 
@@ -489,40 +502,21 @@ private fun FrontMoodRoomView(
             }
             drawPath(roomPath, color = wallColor, style = Stroke(width = wallStroke))
 
-            // Minimalist couch / bed silhouette at bottom center
-            if (anchorId == AnchorId.COUCH) {
-                // Sofa backrest + seat + armrests
-                drawRoundRect(
-                    color = furnitureColor,
-                    topLeft = Offset(w * 0.32f, h * 0.54f),
-                    size = Size(w * 0.36f, h * 0.22f),
-                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-                    style = Stroke(width = wallStroke),
-                )
-                drawRoundRect(
-                    color = furnitureColor,
-                    topLeft = Offset(w * 0.28f, h * 0.66f),
-                    size = Size(w * 0.44f, h * 0.20f),
-                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-                    style = Stroke(width = wallStroke),
-                )
-            } else {
-                // Bed headboard + mattress
-                drawRoundRect(
-                    color = furnitureColor,
-                    topLeft = Offset(w * 0.33f, h * 0.52f),
-                    size = Size(w * 0.34f, h * 0.16f),
-                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
-                    style = Stroke(width = wallStroke),
-                )
-                drawRoundRect(
-                    color = furnitureColor,
-                    topLeft = Offset(w * 0.29f, h * 0.66f),
-                    size = Size(w * 0.42f, h * 0.22f),
-                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
-                    style = Stroke(width = wallStroke),
-                )
-            }
+            // Minimalist COUCH silhouette at bottom center
+            drawRoundRect(
+                color = furnitureColor,
+                topLeft = Offset(w * 0.32f, h * 0.54f),
+                size = Size(w * 0.36f, h * 0.22f),
+                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                style = Stroke(width = wallStroke),
+            )
+            drawRoundRect(
+                color = furnitureColor,
+                topLeft = Offset(w * 0.28f, h * 0.66f),
+                size = Size(w * 0.44f, h * 0.20f),
+                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                style = Stroke(width = wallStroke),
+            )
 
             // Draw the 3 bulbs (Left, Above-Center, Right)
             positionedSlots.forEachIndexed { idx, (target, slotCoord) ->
@@ -530,12 +524,16 @@ private fun FrontMoodRoomView(
                 val by = h * slotCoord.wY
                 val center = Offset(bx, by)
 
-                val st = uiState.lightStates[target.id]
+                val st = uiState.intendedLightStates[target.id] ?: uiState.lightStates[target.id]
                 val bulbRgb = if (st != null && st.cieX != null && st.cieY != null) {
                     ColorSpace.cieXyToRgb(st.cieX, st.cieY, brightness = 1.0f)
                 } else {
-                    val pin = target.pinnedPaletteOffset ?: DefaultProfiles.ringOffsetForUx(slotCoord.uX)
-                    uiState.activePalette.sampleRgb(VectorMath.wrapUnit(pin + uiState.paletteOffset))
+                    val zone = zonedTargets.getOrNull(idx)?.zone ?: target.areaTag
+                    uiState.activePalette.sampleRingColorAtScreenAngle(
+                        screenAngleDeg = CyclicPalette.fixedScreenAngleDegForZone(zone),
+                        centerOffset = CyclicPalette.PIN_OFFSET_CENTER,
+                        ringRotation = uiState.paletteOffset,
+                    )
                 }
                 val glowColor = Color(bulbRgb.toArgbInt())
                 val isSelected = uiState.palettePinMode == PalettePinMode.SINGLE_LIGHT_LOCK &&

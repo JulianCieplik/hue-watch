@@ -337,12 +337,7 @@ class GestureStateMachine(
                     val maxEffective = (config.maxPitchSpanDeg - config.deadZoneDeg).coerceAtLeast(1f)
                     val clampedEff = effectiveDeg.coerceIn(-maxEffective, maxEffective)
 
-                    // Bed mode night-safe turn-on: if bulb was OFF and user pitches upward out of dead zone,
-                    // initialize at 1% warm amber/red before ramping upward.
-                    if (lockedTargetWasOff && activeAnchor == AnchorId.BED && !bedNightSafeActivated && clampedEff > 0f) {
-                        bedNightSafeActivated = true
-                        baseBrightness = 0.01f
-                    }
+                    // Upward/downward pitch dims continuously relative to locked baseline.
 
                     val mapped = if (clampedEff >= 0f) {
                         baseBrightness + (clampedEff / maxEffective) * (1f - baseBrightness)
@@ -504,11 +499,11 @@ class GestureStateMachine(
 
         val existing = lightStates[targetId]
         lockedTargetWasOff = existing == null || !existing.isOn || existing.brightness <= 0f
-        bedNightSafeActivated = lockedTargetWasOff && activeAnchor == AnchorId.BED
-        baseBrightness = when {
-            lockedTargetWasOff && activeAnchor == AnchorId.BED -> 0.01f
-            lockedTargetWasOff -> 0.0f
-            else -> existing?.brightness?.coerceIn(0f, 1f) ?: 0.5f
+        bedNightSafeActivated = false
+        baseBrightness = if (lockedTargetWasOff) {
+            0.0f
+        } else {
+            existing?.brightness?.coerceIn(0f, 1f) ?: 0.5f
         }
         currentBrightness = baseBrightness
         lastHapticStepBucket = floor((currentBrightness * 20f) + 1e-4f).toInt().coerceIn(0, 20)

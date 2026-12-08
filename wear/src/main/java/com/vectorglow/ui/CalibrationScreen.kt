@@ -24,7 +24,6 @@ import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
-import com.vectorglow.data.model.AnchorId
 import com.vectorglow.data.model.ForearmAxis
 import com.vectorglow.ui.theme.NightPalette
 import kotlin.math.roundToInt
@@ -33,7 +32,6 @@ import kotlin.math.roundToInt
 fun CalibrationScreen(
     uiState: VectorGlowUiState,
     hasBlePermissions: Boolean,
-    onSelectAnchor: (AnchorId) -> Unit,
     onSelectAxis: (ForearmAxis) -> Unit,
     onSelectTarget: (String) -> Unit,
     onPulseIdentify: () -> Unit,
@@ -70,12 +68,8 @@ fun CalibrationScreen(
                 color = NightPalette.SoftAmber,
             )
 
-            // Anchor profile + Wrist axis
+            // Wrist axis selector
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                AnchorId.entries.forEach { anchor ->
-                    val sel = anchor == uiState.settings.activeAnchor
-                    CalChip(anchor.name, sel) { onSelectAnchor(anchor) }
-                }
                 ForearmAxis.entries.forEach { axis ->
                     val sel = axis == uiState.settings.forearmAxis
                     CalChip(axis.label, sel) { onSelectAxis(axis) }

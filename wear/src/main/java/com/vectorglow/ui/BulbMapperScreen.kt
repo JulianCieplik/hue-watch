@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
-import com.vectorglow.data.model.AnchorId
 import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.domain.animation.ColorSpace
@@ -60,14 +59,12 @@ import kotlin.math.roundToInt
 @Composable
 fun BulbMapperScreen(
     uiState: VectorGlowUiState,
-    onToggleAnchor: (AnchorId) -> Unit,
     onPulseBulb: (String) -> Unit,
     onZoneCrossedHaptic: () -> Unit,
-    onSaveLayout: (AnchorId, Map<String, BulbCoordinate>) -> Unit,
+    onSaveLayout: (Map<String, BulbCoordinate>) -> Unit,
 ) {
     val profile = uiState.activeProfile
     val targets = profile.targets.take(3)
-    val nextAnchor = if (profile.id == AnchorId.COUCH) AnchorId.BED else AnchorId.COUCH
 
     val draftCoords = remember { mutableStateMapOf<String, BulbCoordinate>() }
     var draggingId by remember { mutableStateOf<String?>(null) }
@@ -94,16 +91,13 @@ fun BulbMapperScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top header: Map Lights • COUCH / BED
+            // Top header: Map Lights (COUCH-only MVP)
             Text(
-                text = "Map Lights • ${profile.id.name}",
+                text = "Map Lights",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 color = Color.White.copy(alpha = 0.90f),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onToggleAnchor(nextAnchor) }
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
             )
 
             // 2D L / C / R Drag-Mapper circular area
@@ -335,7 +329,7 @@ fun BulbMapperScreen(
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color(0xFF143C45))
                     .border(1.dp, Color(0xFF48A9B8), RoundedCornerShape(14.dp))
-                    .clickable { onSaveLayout(profile.id, draftCoords.toMap()) }
+                    .clickable { onSaveLayout(draftCoords.toMap()) }
                     .padding(horizontal = 14.dp, vertical = 5.dp),
             )
         }

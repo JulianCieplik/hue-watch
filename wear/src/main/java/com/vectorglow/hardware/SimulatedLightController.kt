@@ -23,9 +23,9 @@ class SimulatedLightController(
             LightState(
                 isOn = true,
                 brightness = 0.35f,
-                cieX = DefaultProfiles.BED_SAFE_AMBER_CIE_X,
-                cieY = DefaultProfiles.BED_SAFE_AMBER_CIE_Y,
-                mirek = DefaultProfiles.BED_SAFE_AMBER_MIREK,
+                cieX = 0.50f,
+                cieY = 0.41f,
+                mirek = 366,
             )
         },
     )

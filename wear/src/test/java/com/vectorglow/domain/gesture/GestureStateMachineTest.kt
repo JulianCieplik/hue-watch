@@ -110,20 +110,20 @@ class GestureStateMachineTest {
     }
 
     @Test
-    fun `bed mode initializes OFF bulb at 1 percent night safe before ramping upward`() {
+    fun `couch mode initializes OFF bulb at 0 percent without bed night-safe override`() {
         val machine = GestureStateMachine(GestureConfig(lowPassAlpha = 1.0f))
         val states = mapOf("lamp_n" to LightState(isOn = false, brightness = 0.0f))
 
-        machine.onSensorSample(northWithPitchDeg(0f), targets, states, AnchorId.BED, 100L)
-        val dimStart = machine.onTap(states, AnchorId.BED, 200L)
+        machine.onSensorSample(northWithPitchDeg(0f), targets, states, AnchorId.COUCH, 100L)
+        val dimStart = machine.onTap(states, AnchorId.COUCH, 200L)
 
         assertEquals(GestureMode.DIMMING, dimStart.mode)
-        assertTrue(dimStart.bedNightSafeActivated)
-        assertEquals(0.01f, dimStart.targetBrightness!!, 1e-4f)
+        assertFalse(dimStart.bedNightSafeActivated)
+        assertEquals(0.0f, dimStart.targetBrightness!!, 1e-4f)
 
-        // Small upward tilt out of dead zone ramps gently above 1%, not jumping to 50%
-        val slightLift = machine.onSensorSample(northWithPitchDeg(3.5f), targets, states, AnchorId.BED, 300L)
-        assertTrue(slightLift.targetBrightness!! > 0.01f && slightLift.targetBrightness!! < 0.20f)
+        // Small upward tilt out of dead zone ramps upward smoothly from 0%
+        val slightLift = machine.onSensorSample(northWithPitchDeg(3.5f), targets, states, AnchorId.COUCH, 300L)
+        assertTrue(slightLift.targetBrightness!! > 0.0f && slightLift.targetBrightness!! < 0.25f)
     }
 
     @Test

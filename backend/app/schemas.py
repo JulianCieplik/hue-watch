@@ -24,6 +24,12 @@ def _strip_text(value: object) -> object:
     return value
 
 
+def _reject_bool(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a valid threshold")
+    return value
+
+
 def _validate_hex_color(value: str) -> str:
     cleaned = value.strip()
     if not HEX_COLOR_RE.fullmatch(cleaned):
@@ -92,6 +98,29 @@ class MoodListResponse(BaseModel):
     """Response envelope for GET /api/v1/moods."""
 
     items: list[MoodOut]
+
+
+class SearchRequest(BaseModel):
+    """Request payload for POST /api/v1/moods/search."""
+
+    transcript: DescriptionStr
+    top_k: Annotated[int, Strict(), Field(ge=1, le=20)] = 5
+    threshold: Annotated[float, BeforeValidator(_reject_bool), Field(ge=0.0, le=1.0)] | None = None
+
+
+class SearchMatch(MoodOut):
+    """Single RAG search result with cosine similarity and strong-match flag."""
+
+    similarity: float
+    is_strong_match: bool
+
+
+class SearchResponse(BaseModel):
+    """Response payload for POST /api/v1/moods/search."""
+
+    query: str
+    threshold: float
+    matches: list[SearchMatch]
 
 
 class HealthResponse(BaseModel):

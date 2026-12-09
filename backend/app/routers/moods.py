@@ -14,7 +14,15 @@ from sqlalchemy.orm import defer
 from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import Mood
-from app.schemas import HealthResponse, MoodCreate, MoodListResponse, MoodOut
+from app.schemas import (
+    HealthResponse,
+    MoodCreate,
+    MoodListResponse,
+    MoodOut,
+    SearchMatch,
+    SearchRequest,
+    SearchResponse,
+)
 from app.services.embeddings import (
     EmbeddingProvider,
     format_document_text,
@@ -189,6 +197,57 @@ async def create_mood(
         )
     response.status_code = status.HTTP_200_OK
     return MoodOut.model_validate(existing)
+
+
+@moods_router.post(
+    "/search",
+    response_model=SearchResponse,
+    responses={503: {"description": "Database or embedding service unavailable"}},
+)
+async def search_moods(
+    payload: SearchRequest,
+    db: AsyncSession = Depends(get_db),
+    embedder: EmbeddingProvider = Depends(get_embedding_provider),
+    app_settings: Settings = Depends(get_settings),
+) -> SearchResponse:
+    """Search persisted moods by pgvector cosine distance on RETRIEVAL_QUERY embedding."""
+    effective_threshold = (
+        payload.threshold if payload.threshold is not None else app_settings.embedding_threshold
+    )
+    query_vector = await embedder.embed(payload.transcript, task_type="RETRIEVAL_QUERY")
+
+    distance_expr = Mood.embedding.cosine_distance(query_vector).label("distance")
+    stmt = (
+        select(*_MOOD_RETURNING_COLUMNS, distance_expr)
+        .order_by(
+            distance_expr.asc(),
+            Mood.last_used_at.desc().nulls_last(),
+            Mood.created_at.desc(),
+        )
+        .limit(payload.top_k)
+    )
+    rows = (await db.execute(stmt)).mappings().all()
+
+    matches: list[SearchMatch] = []
+    for row in rows:
+        row_dict = dict(row)
+        distance = float(row_dict.pop("distance"))
+        similarity = max(-1.0, min(1.0, 1.0 - distance))
+        matches.append(
+            SearchMatch.model_validate(
+                {
+                    **row_dict,
+                    "similarity": similarity,
+                    "is_strong_match": similarity >= effective_threshold,
+                }
+            )
+        )
+
+    return SearchResponse(
+        query=payload.transcript,
+        threshold=effective_threshold,
+        matches=matches,
+    )
 
 
 @moods_router.post("/{mood_id}/use", response_model=MoodOut)

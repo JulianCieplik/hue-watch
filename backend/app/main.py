@@ -7,13 +7,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import engine
 from app.routers.moods import health_router, moods_router
-from app.services.embeddings import EmbeddingUnavailableError
+from app.services.embeddings import EmbeddingUnavailableError, close_embedding_providers
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Dispose the async SQLAlchemy engine pool cleanly on shutdown."""
+    """Dispose the async SQLAlchemy engine pool and embedding clients cleanly on shutdown."""
     yield
+    await close_embedding_providers()
     await engine.dispose()
 
 

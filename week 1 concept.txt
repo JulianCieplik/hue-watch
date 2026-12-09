@@ -1,0 +1,75 @@
+*Description:*
+Define the concept and scope of your PoC. Identify the problem to solve, expected usages, key capabilities, and why this PoC is meaningful. Prepare a short overview to present during the next weekly sync.
+ 
+*Scope:*
+ * Specify the PoC idea and target user scenario, preferably using SQL DB as a data source 
+ * Describe the problem statement and expected value.
+ * List planned AI capabilities and interactions with your chosen platform
+ * Define data inputs, tooling needs, or integrations.
+ * Prepare a short concept presentation (3-5 minutes).
+ * Prepare Data (SQL, CSV, or any other format).
+
+*IMPORTANT: your application should use AI in real time, meaning you send a request from your application to AI and get responses. It is not enough to use AI only for writing code; interaction with AI should be used within the application.*
+
+ 
+*Acceptance Criteria:* 
+ * Clear written concept uploaded to Jira.
+ * The idea is presented during the weekly update.
+
+ 
+
+*Examples of POC:*
+ * Chatbot from a car-selling dealer (please include dummy data or scrap data from some example dealer pages).
+ * Chatbot for banking pattern analyzer (e.g., payment patterns in the context of mortgages), budget overspends, etc.
+ * Grosseries receipts analyzer (AI can help to get spending by categories, predict budget, etc.)
+ * Q&A chatbot that uses RAG as the information source
+ * Fitness trainer helper, Log Files analyzer and etc.
+
+h3. *Structured Data (SQL / CSV / Excel), example dataset:*
+ * *Tickets / Incidents*
+ ** TicketId
+ ** CreatedDate
+ ** Category
+ ** Priority
+ ** AssignedTeam
+ ** ResolutionTime
+ ** Status
+ * OR *Sales Orders*
+ ** OrderDate
+ ** Customer
+ ** Product
+ ** Region
+ ** Amount
+ * OR *Employee Skills / Training Records*
+ ** Employee
+ ** Skill
+ ** Level
+ ** LastUsedDate
+
+h3. *Unstructured Data, example dataset:*
+ * PDFs: policies, manuals, incident post‑mortems
+ * Markdown / Word docs: retrospectives, meeting notes
+ * Plain text: customer feedback, chat transcripts
+
+h3. *Example of the Chatbot capabilities:*
+
+The bot should:
+ * Answer *fact‑based questions*
+{quote}“What is our refund policy?”
+{quote}
+ * Answer *data questions*
+{quote}“How many high‑priority incidents happened last month?”
+{quote}
+ * Answer *mixed questions*
+{quote}“Based on incident reports and ticket data, what are the most common root causes?
+{quote}
+
+ 
+
+Example of structured data (csv file that can be imported into DB)
+{code:java}
+Timestamp,system_name,component,log_level,corr_id,user_ID,message
+2025-05-01T00:04:59+00:00,casb-proxy-01,CASB,WARN,7de471bf-f865-4d61-8515-5381e4dc6680,SUPERUSER,Inactive Box OAuth grant for eroberts not revoked — 5 days since last use
+2025-05-01T00:11:57+00:00,vuln-scan-01,Vulnerability_Scanner,INFO,ad6853c6-4cd3-46a4-9fc0-8086228ba68a,ADMIN,Asset WKSTN-117 (172.16.254.3) added to scan scope — first scan scheduled
+2025-05-01T00:34:30+00:00,pam-vault-01,PAM,INFO,caf3c094-b61e-48af-8ad7-6a0d52194d62,STANDARDUSER,User glopez checked out credentials for SRV-APP-02 from VAULT-PROD-01 — session initiated
+2025-05-01T00:49:26+00:00,casb-proxy-02,CASB,ERROR,31286dc8-40b1-4b20-99eb-b4955d7ecb5f,ADMIN,Threat score enrichment service unreachable — 15 CASB decisions made without TI context{code}

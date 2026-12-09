@@ -1,2 +1,15 @@
 .venv
 .env
+.gradle/
+build/
+*/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+*.apk
+*.aab
+*.log
+~$*
+*.pptx

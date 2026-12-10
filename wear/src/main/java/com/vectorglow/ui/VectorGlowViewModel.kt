@@ -151,6 +151,7 @@ data class VectorGlowUiState(
     val moodBrowserSearchState: MoodBrowserSearchState = MoodBrowserSearchState.Idle,
     val isSyncingMoods: Boolean = false,
     val browserServerOfflineBanner: String? = null,
+    val activeBrightnessRamp: BrightnessRampUiState? = null,
     // Animation state
     val animationMode: AnimationMode = AnimationMode.LEFT_TO_RIGHT,
     val isAnimating: Boolean = false,
@@ -267,6 +268,46 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         onErrorHaptic = { haptics.bezelDetent() },
     )
 
+    private val brightnessRampController = BrightnessRampController(
+        scope = viewModelScope,
+        controllerProvider = { controller },
+        targetsProvider = { _uiState.value.activeProfile.targets },
+        currentStatesProvider = { effectiveLightStates() },
+        fallbackColorProvider = { targetId ->
+            val state = _uiState.value
+            val target = state.activeProfile.targets.find { it.id == targetId }
+            val zone = target?.areaTag ?: "center"
+            val rgb = state.activePalette.sampleRingColorAtScreenAngle(
+                screenAngleDeg = CyclicPalette.fixedScreenAngleDegForZone(zone),
+                centerOffset = CyclicPalette.PIN_OFFSET_CENTER,
+                ringRotation = state.paletteOffset,
+            )
+            val xy = ColorSpace.rgbToCieXy(rgb)
+            LightState(
+                isOn = true,
+                brightness = 0.60f,
+                cieX = xy.x,
+                cieY = xy.y,
+            )
+        },
+        activeMoodIdProvider = { _uiState.value.activeMoodId },
+        onApplyNonActiveScene = { scene ->
+            moodCoordinator.applySavedMood(scene, fireUseTelemetry = true)
+            _uiState.value.activeProfile.targets.associate { target ->
+                val st = intendedStates[target.id] ?: _uiState.value.lightStates[target.id]
+                    ?: LightState(isOn = true, brightness = 0.60f)
+                target.id to st
+            }
+        },
+        onUpdateIntendedStates = { nextStates ->
+            intendedStates.putAll(nextStates)
+            _uiState.update { it.copy(intendedLightStates = intendedStates.toMap()) }
+        },
+        onTouchGesture = { ts -> gestureMachine.touch(ts) },
+    )
+
+    val activeBrightnessRamp: StateFlow<BrightnessRampUiState?> = brightnessRampController.activeRamp
+
     private val bondStateReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
         override fun onReceive(context: Context, intent: Intent) {
@@ -296,10 +337,23 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     init {
         observeSettings()
         observeMoodCoordinator()
+        observeBrightnessRamp()
         bindController(controller)
         recomputeFieldProjection()
         registerBondReceiver()
         refreshBondedDevices()
+    }
+
+    private fun observeBrightnessRamp() {
+        viewModelScope.launch {
+            brightnessRampController.activeRamp.collectLatest { ramp ->
+                val now = System.currentTimeMillis()
+                _uiState.update { state ->
+                    val next = state.copy(activeBrightnessRamp = ramp)
+                    next.copy(keepScreenOn = computeKeepScreenOn(next, now))
+                }
+            }
+        }
     }
 
     private fun observeMoodCoordinator() {
@@ -492,6 +546,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun onPageChanged(page: Int) {
+        brightnessRampController.cancelIfActive()
         val now = System.currentTimeMillis()
         val prevPage = _uiState.value.activePage
         if (prevPage == PAGE_MOOD_BROWSER && page != PAGE_MOOD_BROWSER) {
@@ -542,6 +597,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             state.moodGenerationPhase == MoodGenerationPhase.PAINTING ||
             state.moodGenerationPhase == MoodGenerationPhase.MIXING ||
             state.moodBrowserSearchState is MoodBrowserSearchState.Searching ||
+            state.activeBrightnessRamp != null ||
             recentWristMotion
     }
 
@@ -556,7 +612,8 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             state.gesture.mode == GestureMode.DIMMING ||
             state.moodGenerationPhase == MoodGenerationPhase.PAINTING ||
             state.moodGenerationPhase == MoodGenerationPhase.MIXING ||
-            state.moodBrowserSearchState is MoodBrowserSearchState.Searching
+            state.moodBrowserSearchState is MoodBrowserSearchState.Searching ||
+            state.activeBrightnessRamp != null
 
     fun startForegroundSensors() {
         val now = System.currentTimeMillis()
@@ -610,6 +667,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun stopForegroundSensorsAndDisconnect() {
+        brightnessRampController.cancelIfActive()
         moodCoordinator.onActivityStopped()
         sensorJob?.cancel()
         sensorJob = null
@@ -858,6 +916,17 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectScenePreset(scene: MoodScene) {
         moodCoordinator.applySavedMood(scene, fireUseTelemetry = true)
+    }
+
+    fun onBrightnessHoldStart(scene: MoodScene? = null): Float =
+        brightnessRampController.onBrightnessHoldStart(scene)
+
+    fun onBrightnessHoldUpdate(brightness: Float, ascending: Boolean? = null) {
+        brightnessRampController.onBrightnessHoldUpdate(brightness, ascending)
+    }
+
+    fun onBrightnessHoldEnd(finalBrightness: Float) {
+        brightnessRampController.onBrightnessHoldEnd(finalBrightness)
     }
 
     fun rotatePaletteByDelta(deltaFraction: Float) {

@@ -1266,4 +1266,279 @@ class MoodBrowserCoordinatorTest {
         assertEquals(0, wrapped.nextStopIndex)
         assertTrue(wrapped.triggerDetent)
     }
+
+    @Test
+    fun `two-tier search with strong match keeps secondary 0_61 to 0_67 matches up to 5 descending and excludes 0_60 and below`() = runBlocking {
+        assertEquals(0.61, MoodBrowserCoordinator.MIN_DISPLAY_SIMILARITY, 1e-6)
+        val server = MockWebServer()
+        server.start()
+        try {
+            fun matchJson(id: String, title: String, similarity: Double, isStrong: Boolean) = """
+                {
+                  "id": "$id",
+                  "title": "$title",
+                  "transcript": "$title",
+                  "scene_description": "$title desc",
+                  "palette_hex": ["#FF8C42", "#FFB563", "#3D2B56"],
+                  "assignments": [
+                    {"area": "Left", "hex": "#FF8C42", "palette_index": 0, "brightness": 75},
+                    {"area": "Center", "hex": "#FFB563", "palette_index": 1, "brightness": 85},
+                    {"area": "Right", "hex": "#3D2B56", "palette_index": 2, "brightness": 55}
+                  ],
+                  "use_count": 1,
+                  "similarity": $similarity,
+                  "is_strong_match": $isStrong
+                }
+            """.trimIndent()
+
+            // Intentionally unsorted + 7 candidates: 2 strong (>=0.68), 4 secondary (>=0.61), 1 below (0.59 <= 0.60).
+            val body = """
+                {
+                  "query": "warm evening",
+                  "threshold": 0.68,
+                  "matches": [
+                    ${matchJson("id-sec-low", "Secondary 0.61", 0.61, false)},
+                    ${matchJson("id-sec-high", "Secondary 0.66", 0.66, false)},
+                    ${matchJson("id-below", "Below 0.59", 0.59, false)},
+                    ${matchJson("id-strong-1", "Strong 0.89", 0.89, true)},
+                    ${matchJson("id-sec-mid", "Secondary 0.64", 0.64, false)},
+                    ${matchJson("id-strong-2", "Strong 0.72", 0.72, true)},
+                    ${matchJson("id-sec-sixth", "Secondary 0.62", 0.62, false)}
+                  ]
+                }
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(body))
+
+            val harness = TestHarness(
+                scope = this,
+                baseUrlProvider = { server.url("/").toString().trimEnd('/') },
+            )
+            harness.coordinator.searchByTranscript("warm evening").join()
+
+            val state = harness.coordinator.snapshot.value.searchState
+            assertTrue(state is MoodBrowserSearchState.ShowingMatches)
+            state as MoodBrowserSearchState.ShowingMatches
+            assertEquals(
+                listOf("id-strong-1", "id-strong-2", "id-sec-high", "id-sec-mid", "id-sec-sixth"),
+                state.matches.map { it.scene.id },
+            )
+            assertFalse(state.matches.any { it.scene.id == "id-below" })
+            assertFalse(state.matches.any { it.scene.id == "id-sec-low" }) // trimmed by top 5 limit
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `two-tier search with zero strong matches keeps 0_61 plus fallback matches in NoStrongMatch and supports Create mood and cancel`() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val responseBody = """
+                {
+                  "query": "amber twilight",
+                  "threshold": 0.68,
+                  "matches": [
+                    {
+                      "id": "fb-below",
+                      "title": "Weak 0.59",
+                      "transcript": "weak",
+                      "scene_description": "Weak",
+                      "palette_hex": ["#112233", "#445566", "#778899"],
+                      "assignments": [
+                        {"area": "Left", "hex": "#112233", "palette_index": 0, "brightness": 50},
+                        {"area": "Center", "hex": "#445566", "palette_index": 1, "brightness": 55},
+                        {"area": "Right", "hex": "#778899", "palette_index": 2, "brightness": 60}
+                      ],
+                      "similarity": 0.59,
+                      "is_strong_match": false
+                    },
+                    {
+                      "id": "fb-62",
+                      "title": "Fallback 0.62",
+                      "transcript": "fallback 62",
+                      "scene_description": "Warm dusk",
+                      "palette_hex": ["#FF8C42", "#FFB563", "#3D2B56"],
+                      "assignments": [
+                        {"area": "Left", "hex": "#FF8C42", "palette_index": 0, "brightness": 70},
+                        {"area": "Center", "hex": "#FFB563", "palette_index": 1, "brightness": 75},
+                        {"area": "Right", "hex": "#3D2B56", "palette_index": 2, "brightness": 60}
+                      ],
+                      "similarity": 0.62,
+                      "is_strong_match": false
+                    },
+                    {
+                      "id": "fb-66",
+                      "title": "Fallback 0.66",
+                      "transcript": "fallback 66",
+                      "scene_description": "Twilight amber",
+                      "palette_hex": ["#E07A5F", "#F2CC8F", "#3D405B"],
+                      "assignments": [
+                        {"area": "Left", "hex": "#E07A5F", "palette_index": 0, "brightness": 75},
+                        {"area": "Center", "hex": "#F2CC8F", "palette_index": 1, "brightness": 80},
+                        {"area": "Right", "hex": "#3D405B", "palette_index": 2, "brightness": 65}
+                      ],
+                      "similarity": 0.66,
+                      "is_strong_match": false
+                    }
+                  ]
+                }
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(responseBody))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(responseBody))
+            server.enqueue(
+                MockResponse().setResponseCode(201).setBody(
+                    """
+                    {
+                      "id": "${UUID.randomUUID()}",
+                      "title": "Amber Twilight",
+                      "transcript": "amber twilight",
+                      "scene_description": "Created twilight mood",
+                      "palette_hex": ["#FF9F1C", "#FFBF69", "#2EC4B6"],
+                      "assignments": [
+                        {"area": "Left", "hex": "#FF9F1C", "palette_index": 0, "brightness": 80},
+                        {"area": "Center", "hex": "#FFBF69", "palette_index": 1, "brightness": 85},
+                        {"area": "Right", "hex": "#2EC4B6", "palette_index": 2, "brightness": 70}
+                      ],
+                      "use_count": 1
+                    }
+                    """.trimIndent(),
+                ),
+            )
+
+            val generator = ScriptedMoodGenerator {
+                Result.success(
+                    GeneratedMood(
+                        title = "Amber Twilight",
+                        sceneDescription = "Created twilight mood",
+                        paletteHex = listOf("#FF9F1C", "#FFBF69", "#2EC4B6"),
+                        assignments = listOf(
+                            GeneratedAreaAssignment("Left", 0, "#FF9F1C", 80),
+                            GeneratedAreaAssignment("Center", 1, "#FFBF69", 85),
+                            GeneratedAreaAssignment("Right", 2, "#2EC4B6", 70),
+                        ),
+                    ),
+                )
+            }
+
+            val harness = TestHarness(
+                scope = this,
+                baseUrlProvider = { server.url("/").toString().trimEnd('/') },
+                generator = generator,
+            )
+            val initialLights = harness.controller.states.value
+
+            // 1. Search -> NoStrongMatch carrying >= 0.61 fallback matches descending, excluding <= 0.60
+            harness.coordinator.searchByTranscript("amber twilight").join()
+            val state = harness.coordinator.snapshot.value.searchState
+            assertTrue(state is MoodBrowserSearchState.NoStrongMatch)
+            state as MoodBrowserSearchState.NoStrongMatch
+            assertFalse(state.isOffline)
+            assertEquals(listOf("fb-66", "fb-62"), state.fallbackMatches.map { it.scene.id })
+            assertEquals(initialLights, harness.controller.states.value)
+
+            // 2. Cancel via Back / onCancelSearch -> exits to Idle without touching lights or generator
+            harness.coordinator.cancelSearch()
+            assertTrue(harness.coordinator.snapshot.value.searchState is MoodBrowserSearchState.Idle)
+            assertEquals(initialLights, harness.controller.states.value)
+            assertTrue(generator.invokedTranscripts.isEmpty())
+
+            // 3. Search again -> tap "Create mood" -> generates & applies mood and exits to Idle
+            harness.coordinator.searchByTranscript("amber twilight").join()
+            assertTrue(harness.coordinator.snapshot.value.searchState is MoodBrowserSearchState.NoStrongMatch)
+            harness.coordinator.generateMoodFromTranscript("amber twilight", fromBrowserSearch = true).join()
+            harness.coordinator.awaitPendingFlush()
+
+            assertEquals(listOf("amber twilight"), generator.invokedTranscripts)
+            assertTrue(harness.coordinator.snapshot.value.searchState is MoodBrowserSearchState.Idle)
+            assertEquals("Amber Twilight", harness.activePalette.title)
+            assertEquals(0f, harness.ringRotation, 1e-5f)
+            assertFalse(harness.store.scenes.first().pendingSync)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `tapping older mood updates usage metadata and syncs without moving it to index 0`() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            fun serverMoodJson(
+                id: String,
+                title: String,
+                createdAt: String,
+                lastUsedAt: String,
+                useCount: Int,
+            ) = """
+                {
+                  "id": "$id",
+                  "title": "$title",
+                  "transcript": "$title",
+                  "scene_description": "$title desc",
+                  "palette_hex": ["#FF8C42", "#FFB563", "#3D2B56"],
+                  "assignments": [
+                    {"area": "Left", "hex": "#FF8C42", "palette_index": 0, "brightness": 75},
+                    {"area": "Center", "hex": "#FFB563", "palette_index": 1, "brightness": 85},
+                    {"area": "Right", "hex": "#3D2B56", "palette_index": 2, "brightness": 55}
+                  ],
+                  "use_count": $useCount,
+                  "created_at": "$createdAt",
+                  "last_used_at": "$lastUsedAt"
+                }
+            """.trimIndent()
+
+            val mNewId = "11111111-1111-4111-8111-111111111111"
+            val mTieAId = "22222222-2222-4222-8222-222222222222"
+            val mTieBId = "33333333-3333-4333-8333-333333333333"
+            val mOldId = "44444444-4444-4444-8444-444444444444"
+
+            val mNewest = serverMoodJson(mNewId, "Zeta Newest", "2026-12-10T14:00:00Z", "2026-12-10T14:00:00Z", 1)
+            val mTieAlpha = serverMoodJson(mTieAId, "Alpha Tie", "2026-12-10T12:00:00Z", "2026-12-10T12:00:00Z", 1)
+            val mTieBeta = serverMoodJson(mTieBId, "Beta Tie", "2026-12-10T12:00:00Z", "2026-12-10T12:00:00Z", 1)
+            val mOldest = serverMoodJson(mOldId, "Older Mood", "2026-12-10T09:00:00Z", "2026-12-10T09:00:00Z", 1)
+            val mOldestUsed = serverMoodJson(mOldId, "Older Mood", "2026-12-10T09:00:00Z", "2026-12-10T19:30:00Z", 2)
+
+            // 1. Initial GET /api/v1/moods
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody("""{"items":[$mNewest,$mTieBeta,$mTieAlpha,$mOldest]}"""),
+            )
+            // 2. POST /api/v1/moods/<mOldId>/use
+            server.enqueue(MockResponse().setResponseCode(200).setBody(mOldestUsed))
+            // 3. Re-entry GET /api/v1/moods where backend puts mOldId FIRST due to last_used_at DESC
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody("""{"items":[$mOldestUsed,$mNewest,$mTieBeta,$mTieAlpha]}"""),
+            )
+
+            val harness = TestHarness(
+                scope = this,
+                baseUrlProvider = { server.url("/").toString().trimEnd('/') },
+            )
+
+            harness.coordinator.syncWithBackend().join()
+            server.takeRequest() // initial GET /api/v1/moods
+            val expectedOrder = listOf(mNewId, mTieAId, mTieBId, mOldId)
+            assertEquals(expectedOrder, harness.store.scenes.map { it.id })
+            assertTrue(harness.store.scenes.first().effectiveCreatedAtMs() > harness.store.scenes.last().effectiveCreatedAtMs())
+
+            // Tap older mood at index 3 (not index 0)
+            val olderScene = harness.store.scenes[3]
+            harness.coordinator.applySavedMood(olderScene, fireUseTelemetry = true).join()
+            val useReq = server.takeRequest()
+            assertEquals("POST", useReq.method)
+            assertEquals("/api/v1/moods/$mOldId/use", useReq.path)
+
+            assertEquals(mOldId, harness.coordinator.snapshot.value.activeMoodId)
+            assertEquals(expectedOrder, harness.store.scenes.map { it.id })
+            assertEquals(3, harness.store.scenes.indexOfFirst { it.id == mOldId })
+            assertEquals(2, harness.store.scenes[3].useCount)
+
+            // Subsequent sync returning mOldId first from backend must STILL keep mOldId at index 3
+            harness.coordinator.syncWithBackend().join()
+            assertEquals(expectedOrder, harness.store.scenes.map { it.id })
+            assertEquals(3, harness.store.scenes.indexOfFirst { it.id == mOldId })
+        } finally {
+            server.shutdown()
+        }
+    }
 }

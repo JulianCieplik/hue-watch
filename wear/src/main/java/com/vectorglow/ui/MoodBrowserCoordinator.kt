@@ -16,9 +16,8 @@ import com.vectorglow.data.remote.MoodSpatialMapper
 import com.vectorglow.data.storage.MoodSceneStore
 import com.vectorglow.domain.animation.CyclicPalette
 import com.vectorglow.hardware.LightController
+import java.time.Instant
 import java.util.UUID
-import kotlin.math.abs
-import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -46,6 +45,7 @@ sealed interface MoodBrowserSearchState {
     data class NoStrongMatch(
         val transcript: String,
         val isOffline: Boolean,
+        val fallbackMatches: List<MoodSearchMatch> = emptyList(),
     ) : MoodBrowserSearchState
 
     val isSpeechButtonVisible: Boolean
@@ -62,73 +62,36 @@ data class MoodCoordinatorSnapshot(
 )
 
 /**
- * Pure OLED center-fade scrim alpha calculator for [MoodBrowserScreen] mood rows.
+ * Pure OLED bottom-up fade & contrast constants for [MoodBrowserScreen] mood cards.
  *
- * Keeps outer left/right flanks at `0.0f` alpha (vivid color bars) while darkening the center
- * text region to `>= 0.85f` (`0.88f..0.94f`) with a smooth cubic Hermite feather.
+ * Keeps the horizontal color gradient vivid while applying a faint continuous bottom-up vertical
+ * gradient (`0.0f` transparent -> `0.42f` transparent -> `0.75f` 0.18 -> `1.0f` 0.42) behind
+ * bottom-left shadowed typography with no visible box scrim.
  */
 object MoodScrimMath {
-    const val CENTER_CORE_ALPHA = 0.94f
-    const val SHOULDER_ALPHA = 0.88f
+    const val ACTIVE_BORDER_HEX = 0xFFD0D5DC
+    const val ACTIVE_BORDER_ALPHA = 0.72f
+    const val TEXT_SHADOW_ALPHA = 0.50f
+    const val TEXT_SHADOW_BLUR_RADIUS = 10f
 
-    fun computeScrimAlpha(
-        xFraction: Float,
-        centerFraction: Float = 0.5f,
-        textHalfWidthFraction: Float = 0.20f,
-        featherFraction: Float = 0.14f,
-    ): Float {
-        val x = xFraction.coerceIn(0f, 1f)
-        val safeCenter = centerFraction.coerceIn(0.35f, 0.65f)
-        val minEdgeDist = min(safeCenter, 1f - safeCenter)
-        val maxReach = (minEdgeDist - 0.06f).coerceAtLeast(0.14f)
-        val safeCoreHalf = textHalfWidthFraction.coerceIn(0.08f, (maxReach - 0.06f).coerceAtLeast(0.08f))
-        val safeFeather = featherFraction.coerceIn(0.06f, (maxReach - safeCoreHalf).coerceAtLeast(0.06f))
+    val BOTTOM_FADE_STOPS: List<Pair<Float, Float>> = listOf(
+        0.0f to 0.0f,
+        0.42f to 0.0f,
+        0.75f to 0.18f,
+        1.0f to 0.42f,
+    )
 
-        val dist = abs(x - safeCenter)
-        if (dist <= safeCoreHalf) {
-            val t = dist / safeCoreHalf
-            return CENTER_CORE_ALPHA - (CENTER_CORE_ALPHA - SHOULDER_ALPHA) * (t * t)
+    fun computeBottomFadeAlpha(yFraction: Float): Float {
+        val y = yFraction.coerceIn(0f, 1f)
+        for (i in 0 until BOTTOM_FADE_STOPS.lastIndex) {
+            val (y0, a0) = BOTTOM_FADE_STOPS[i]
+            val (y1, a1) = BOTTOM_FADE_STOPS[i + 1]
+            if (y <= y1) {
+                val t = if (y1 > y0) (y - y0) / (y1 - y0) else 0f
+                return a0 + (a1 - a0) * t
+            }
         }
-        if (dist >= safeCoreHalf + safeFeather) {
-            return 0.0f
-        }
-        val u = ((dist - safeCoreHalf) / safeFeather).coerceIn(0f, 1f)
-        val smooth = 1f - (3f * u * u - 2f * u * u * u)
-        return (SHOULDER_ALPHA * smooth).coerceIn(0f, 1f)
-    }
-
-    fun buildHorizontalScrimStops(
-        centerFraction: Float = 0.5f,
-        textHalfWidthFraction: Float = 0.20f,
-        featherFraction: Float = 0.14f,
-    ): List<Pair<Float, Float>> {
-        val safeCenter = centerFraction.coerceIn(0.35f, 0.65f)
-        val minEdgeDist = min(safeCenter, 1f - safeCenter)
-        val maxReach = (minEdgeDist - 0.06f).coerceAtLeast(0.14f)
-        val safeCoreHalf = textHalfWidthFraction.coerceIn(0.08f, (maxReach - 0.06f).coerceAtLeast(0.08f))
-        val safeFeather = featherFraction.coerceIn(0.06f, (maxReach - safeCoreHalf).coerceAtLeast(0.06f))
-        val totalHalf = safeCoreHalf + safeFeather
-
-        val positions = listOf(
-            0f,
-            (safeCenter - totalHalf).coerceIn(0f, 1f),
-            (safeCenter - safeCoreHalf - safeFeather * 0.5f).coerceIn(0f, 1f),
-            (safeCenter - safeCoreHalf).coerceIn(0f, 1f),
-            safeCenter,
-            (safeCenter + safeCoreHalf).coerceIn(0f, 1f),
-            (safeCenter + safeCoreHalf + safeFeather * 0.5f).coerceIn(0f, 1f),
-            (safeCenter + totalHalf).coerceIn(0f, 1f),
-            1f,
-        ).distinct().sorted()
-
-        return positions.map { pos ->
-            pos to computeScrimAlpha(
-                xFraction = pos,
-                centerFraction = safeCenter,
-                textHalfWidthFraction = safeCoreHalf,
-                featherFraction = safeFeather,
-            )
-        }
+        return BOTTOM_FADE_STOPS.last().second
     }
 }
 
@@ -278,13 +241,17 @@ class MoodBrowserCoordinator(
             val profile = profileProvider()
             when (val res = backendClient.searchMoods(transcript = clean, profile = profile, topK = 5, threshold = null)) {
                 is LanResult.Success -> {
-                    val strong = res.value.strongMatches
-                    if (strong.isNotEmpty()) {
+                    val displayMatches = res.value.matches
+                        .filter { it.isStrongMatch || it.similarity >= MIN_DISPLAY_SIMILARITY }
+                        .sortedByDescending { it.similarity }
+                        .take(5)
+                    val hasStrong = displayMatches.any { it.isStrongMatch }
+                    if (hasStrong) {
                         _snapshot.update {
                             it.copy(
                                 searchState = MoodBrowserSearchState.ShowingMatches(
                                     transcript = clean,
-                                    matches = strong,
+                                    matches = displayMatches,
                                 ),
                                 serverOfflineBanner = null,
                             )
@@ -295,6 +262,7 @@ class MoodBrowserCoordinator(
                                 searchState = MoodBrowserSearchState.NoStrongMatch(
                                     transcript = clean,
                                     isOffline = false,
+                                    fallbackMatches = displayMatches,
                                 ),
                                 serverOfflineBanner = null,
                             )
@@ -309,6 +277,7 @@ class MoodBrowserCoordinator(
                             searchState = MoodBrowserSearchState.NoStrongMatch(
                                 transcript = clean,
                                 isOffline = true,
+                                fallbackMatches = emptyList(),
                             ),
                             serverOfflineBanner = "Server offline",
                         )
@@ -494,6 +463,8 @@ class MoodBrowserCoordinator(
                     id = UUID.randomUUID().toString(),
                     anchorProfile = AnchorId.COUCH,
                     pendingSync = true,
+                    createdAt = Instant.ofEpochMilli(finishNow).toString(),
+                    createdAtMs = finishNow,
                 )
                 val resolvedMapped = mapped.copy(scene = pendingScene)
                 val uniquePaletteId = "gen_${finishNow}_${pendingScene.id.take(8)}"
@@ -623,5 +594,9 @@ class MoodBrowserCoordinator(
         generationJob?.cancel()
         flushJob?.cancel()
         backendClient.releaseNetworkResources()
+    }
+
+    companion object {
+        const val MIN_DISPLAY_SIMILARITY = 0.61
     }
 }

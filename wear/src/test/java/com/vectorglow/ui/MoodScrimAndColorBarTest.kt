@@ -3,75 +3,197 @@ package com.vectorglow.ui
 import com.vectorglow.data.model.LightAssignment
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.model.ZoneAssignmentWire
+import com.vectorglow.data.remote.MoodSearchMatch
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MoodScrimAndColorBarTest {
 
     @Test
-    fun `scrim alpha returns zero at outer edges and at least 0_85 across center text span`() {
-        // Default center parameters
-        assertEquals(0.0f, MoodScrimMath.computeScrimAlpha(0.0f), 1e-5f)
-        assertEquals(0.0f, MoodScrimMath.computeScrimAlpha(1.0f), 1e-5f)
-        assertEquals(0.0f, MoodScrimMath.computeScrimAlpha(0.05f), 1e-5f)
-        assertEquals(0.0f, MoodScrimMath.computeScrimAlpha(0.95f), 1e-5f)
+    fun `bottom-up vertical fade stays transparent above 0_42 and rises smoothly to 0_42 at bottom`() {
+        assertEquals(
+            listOf(
+                0.0f to 0.0f,
+                0.42f to 0.0f,
+                0.75f to 0.18f,
+                1.0f to 0.42f,
+            ),
+            MoodScrimMath.BOTTOM_FADE_STOPS,
+        )
 
-        assertEquals(MoodScrimMath.CENTER_CORE_ALPHA, MoodScrimMath.computeScrimAlpha(0.5f), 1e-5f)
-        assertTrue(MoodScrimMath.computeScrimAlpha(0.5f) >= 0.85f)
+        assertEquals(0.0f, MoodScrimMath.computeBottomFadeAlpha(0.0f), 1e-5f)
+        assertEquals(0.0f, MoodScrimMath.computeBottomFadeAlpha(0.42f), 1e-5f)
+        assertEquals(0.18f, MoodScrimMath.computeBottomFadeAlpha(0.75f), 1e-5f)
+        assertEquals(0.42f, MoodScrimMath.computeBottomFadeAlpha(1.0f), 1e-5f)
 
-        // Entire default text span [0.30, 0.70] remains >= 0.85f
-        for (i in 30..70) {
-            val x = i / 100f
-            val alpha = MoodScrimMath.computeScrimAlpha(x)
-            assertTrue("Expected alpha >= 0.85f at x=$x, got $alpha", alpha >= 0.85f)
+        // Monotonic non-decreasing fade across [0.42, 1.0]
+        var prev = 0.0f
+        for (i in 0..100) {
+            val alpha = MoodScrimMath.computeBottomFadeAlpha(i / 100f)
+            assertTrue("Expected monotonic alpha at step $i: $alpha >= $prev", alpha >= prev - 1e-6f)
+            prev = alpha
         }
 
-        // Feather decays monotonically on both flanks
-        val leftShoulder = MoodScrimMath.computeScrimAlpha(0.30f)
-        val leftMid = MoodScrimMath.computeScrimAlpha(0.23f)
-        val leftOuter = MoodScrimMath.computeScrimAlpha(0.16f)
-        assertTrue(leftShoulder >= leftMid && leftMid > leftOuter && leftOuter == 0.0f)
+        // Selection highlight and outward-feathering text shadow parameters
+        assertEquals(0xFFD0D5DC, MoodScrimMath.ACTIVE_BORDER_HEX)
+        assertEquals(0.72f, MoodScrimMath.ACTIVE_BORDER_ALPHA, 1e-5f)
+        assertEquals(0.50f, MoodScrimMath.TEXT_SHADOW_ALPHA, 1e-5f)
+        assertEquals(10f, MoodScrimMath.TEXT_SHADOW_BLUR_RADIUS, 1e-5f)
+    }
 
-        val rightShoulder = MoodScrimMath.computeScrimAlpha(0.70f)
-        val rightMid = MoodScrimMath.computeScrimAlpha(0.77f)
-        val rightOuter = MoodScrimMath.computeScrimAlpha(0.84f)
-        assertTrue(rightShoulder >= rightMid && rightMid > rightOuter && rightOuter == 0.0f)
+    private fun testMood(idx: Int) = MoodScene(
+        id = "m$idx",
+        title = "Mood $idx",
+        paletteHex = listOf("#FF8C42", "#FFB563", "#3D2B56"),
+    )
+
+    @Test
+    fun `circular scroll activates at 4 plus moods with scenes_size plus 1 cycle and trailing sentinel dot`() {
+        val threeMoods = (0 until 3).map(::testMood)
+        assertFalse(MoodBrowserListMath.isCircular(threeMoods.size))
+        assertEquals(3, MoodBrowserListMath.cycleLength(threeMoods.size))
+        assertEquals(3, MoodBrowserListMath.totalItemCount(threeMoods.size))
+        assertEquals(MoodListSlot.Mood(threeMoods[2], 2), MoodBrowserListMath.slotAt(threeMoods, 2))
+        assertNull(MoodBrowserListMath.slotAt(threeMoods, 3))
+
+        val fourMoods = (0 until 4).map(::testMood)
+        assertTrue(MoodBrowserListMath.isCircular(fourMoods.size))
+        assertEquals(5, MoodBrowserListMath.cycleLength(fourMoods.size))
+
+        val midStart = MoodBrowserListMath.middleCycleStart(fourMoods.size)
+        assertEquals(MoodListSlot.Mood(fourMoods[0], 0), MoodBrowserListMath.slotAt(fourMoods, midStart))
+        assertEquals(MoodListSlot.Mood(fourMoods[3], 3), MoodBrowserListMath.slotAt(fourMoods, midStart + 3))
+        assertEquals(MoodListSlot.SentinelDot, MoodBrowserListMath.slotAt(fourMoods, midStart + 4))
+        assertEquals(MoodListSlot.Mood(fourMoods[0], 0), MoodBrowserListMath.slotAt(fourMoods, midStart + 5))
+        assertEquals(MoodListSlot.SentinelDot, MoodBrowserListMath.slotAt(fourMoods, midStart - 1))
+
+        // Keys across two consecutive cycles must be strictly distinct
+        val keys = (midStart until midStart + 10).map { idx ->
+            MoodBrowserListMath.itemKey(fourMoods, idx)
+        }.toSet()
+        assertEquals(10, keys.size)
     }
 
     @Test
-    fun `scrim alpha clamps extreme text widths and asymmetric browse padding while keeping outer edges vivid`() {
-        val cases = listOf(
-            Triple(0.44f, 0.25f, 0.14f), // asymmetric start=24dp, end=44dp with long title
-            Triple(0.50f, 0.90f, 0.40f), // extreme oversized inputs clamped safely
-            Triple(0.35f, 0.02f, 0.02f), // narrow minimum inputs
+    fun `entry scroll index centers active mood in both finite and circular modes`() {
+        assertNull(MoodBrowserListMath.resolveEntryScrollIndex(emptyList(), "m1"))
+
+        val threeMoods = (0 until 3).map(::testMood)
+        assertEquals(2, MoodBrowserListMath.resolveEntryScrollIndex(threeMoods, "m2"))
+        assertNull(MoodBrowserListMath.resolveEntryScrollIndex(threeMoods, null))
+        assertNull(MoodBrowserListMath.resolveEntryScrollIndex(threeMoods, "missing"))
+
+        val fiveMoods = (0 until 5).map(::testMood)
+        val midStart = MoodBrowserListMath.middleCycleStart(fiveMoods.size)
+        assertEquals(midStart + 3, MoodBrowserListMath.resolveEntryScrollIndex(fiveMoods, "m3"))
+        assertEquals(midStart, MoodBrowserListMath.resolveEntryScrollIndex(fiveMoods, null))
+        assertEquals(midStart, MoodBrowserListMath.resolveEntryScrollIndex(fiveMoods, "missing"))
+    }
+
+    @Test
+    fun `search picker loops with sentinel dot when combined entries are 4 plus and stays finite below 4`() {
+        fun match(idx: Int, sim: Float, strong: Boolean) = MoodSearchMatch(
+            scene = testMood(idx),
+            similarity = sim,
+            isStrongMatch = strong,
         )
 
-        for ((center, halfW, feather) in cases) {
-            assertEquals(
-                "Left edge 0f must stay transparent for ($center, $halfW, $feather)",
-                0.0f,
-                MoodScrimMath.computeScrimAlpha(0.0f, center, halfW, feather),
-                1e-5f,
-            )
-            assertEquals(
-                "Right edge 1f must stay transparent for ($center, $halfW, $feather)",
-                0.0f,
-                MoodScrimMath.computeScrimAlpha(1.0f, center, halfW, feather),
-                1e-5f,
-            )
-            val centerAlpha = MoodScrimMath.computeScrimAlpha(center, center, halfW, feather)
-            assertTrue("Center alpha must be >= 0.85f, got $centerAlpha", centerAlpha >= 0.85f)
+        // ShowingMatches with 1 match + Create mood + Return = 3 combined (< 4) -> non-looping, match #1 at 0
+        val oneStrong = MoodBrowserSearchState.ShowingMatches(
+            transcript = "sunset",
+            matches = listOf(match(0, 0.90f, true)),
+        )
+        val entries3 = SearchPickerMath.buildEntries(oneStrong)
+        assertEquals(3, entries3.size)
+        assertFalse(SearchPickerMath.isCircular(entries3.size))
+        assertEquals(3, SearchPickerMath.totalItemCount(entries3.size))
+        assertEquals(0, SearchPickerMath.initialCenterIndex(entries3))
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.Match(oneStrong.matches[0])),
+            SearchPickerMath.slotAt(entries3, 0),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.CreateMood("sunset")),
+            SearchPickerMath.slotAt(entries3, 1),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.ReturnToBrowser),
+            SearchPickerMath.slotAt(entries3, 2),
+        )
+        assertNull(SearchPickerMath.slotAt(entries3, 3))
 
-            val stops = MoodScrimMath.buildHorizontalScrimStops(center, halfW, feather)
-            assertEquals(0.0f, stops.first().first, 1e-5f)
-            assertEquals(0.0f, stops.first().second, 1e-5f)
-            assertEquals(1.0f, stops.last().first, 1e-5f)
-            assertEquals(0.0f, stops.last().second, 1e-5f)
-            for (idx in 0 until stops.lastIndex) {
-                assertTrue(stops[idx + 1].first > stops[idx].first)
-            }
-        }
+        // ShowingMatches with 2 matches + Create mood + Return = 4 combined (>= 4) -> circular (5-slot cycle), match #1 centered
+        val twoStrong = MoodBrowserSearchState.ShowingMatches(
+            transcript = "sunset",
+            matches = listOf(match(0, 0.90f, true), match(1, 0.64f, false)),
+        )
+        val entries4 = SearchPickerMath.buildEntries(twoStrong)
+        assertEquals(4, entries4.size)
+        assertTrue(SearchPickerMath.isCircular(entries4.size))
+        assertEquals(5, SearchPickerMath.cycleLength(entries4.size))
+        val mid4 = SearchPickerMath.initialCenterIndex(entries4)
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.Match(twoStrong.matches[0])),
+            SearchPickerMath.slotAt(entries4, mid4),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.CreateMood("sunset")),
+            SearchPickerMath.slotAt(entries4, mid4 + 2),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.ReturnToBrowser),
+            SearchPickerMath.slotAt(entries4, mid4 + 3),
+        )
+        assertEquals(SearchPickerSlot.SentinelDot, SearchPickerMath.slotAt(entries4, mid4 + 4))
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.Match(twoStrong.matches[0])),
+            SearchPickerMath.slotAt(entries4, mid4 + 5),
+        )
+
+        // NoStrongMatch with 0 fallbacks -> [Create mood, Return] = 2 (< 4), non-looping, "Create mood" at 0
+        val noStrongEmpty = MoodBrowserSearchState.NoStrongMatch(
+            transcript = "aurora",
+            isOffline = true,
+            fallbackMatches = emptyList(),
+        )
+        val noStrongEmptyEntries = SearchPickerMath.buildEntries(noStrongEmpty)
+        assertEquals(2, noStrongEmptyEntries.size)
+        assertFalse(SearchPickerMath.isCircular(noStrongEmptyEntries.size))
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.CreateMood("aurora")),
+            SearchPickerMath.slotAt(noStrongEmptyEntries, 0),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.ReturnToBrowser),
+            SearchPickerMath.slotAt(noStrongEmptyEntries, 1),
+        )
+
+        // NoStrongMatch with 2 fallback matches + Create mood + Return = 4 combined -> "Create mood" at 0, Return at 1, fallbacks below
+        val noStrongWithFallbacks = MoodBrowserSearchState.NoStrongMatch(
+            transcript = "dusk",
+            isOffline = false,
+            fallbackMatches = listOf(match(0, 0.65f, false), match(1, 0.62f, false)),
+        )
+        val noStrongEntries = SearchPickerMath.buildEntries(noStrongWithFallbacks)
+        assertEquals(4, noStrongEntries.size)
+        assertTrue(SearchPickerMath.isCircular(noStrongEntries.size))
+        val noStrongStart = SearchPickerMath.initialCenterIndex(noStrongEntries)
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.CreateMood("dusk")),
+            SearchPickerMath.slotAt(noStrongEntries, noStrongStart),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.ReturnToBrowser),
+            SearchPickerMath.slotAt(noStrongEntries, noStrongStart + 1),
+        )
+        assertEquals(
+            SearchPickerSlot.Entry(SearchPickerEntry.Match(noStrongWithFallbacks.fallbackMatches[0])),
+            SearchPickerMath.slotAt(noStrongEntries, noStrongStart + 2),
+        )
+        assertEquals(SearchPickerSlot.SentinelDot, SearchPickerMath.slotAt(noStrongEntries, noStrongStart + 4))
     }
 
     @Test

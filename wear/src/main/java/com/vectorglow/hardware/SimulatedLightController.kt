@@ -4,6 +4,7 @@ import com.vectorglow.data.model.ConnectionStatus
 import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.LightState
 import com.vectorglow.data.model.MoodScene
+import com.vectorglow.domain.BrightnessRampMath
 import com.vectorglow.domain.animation.ColorSpace
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,8 +51,15 @@ class SimulatedLightController(
 
     override suspend fun setBrightness(targetId: String, brightness: Float) {
         val clamped = brightness.coerceIn(0f, 1f)
-        val prev = _states.value[targetId] ?: LightState(isOn = clamped > 0f, brightness = clamped)
-        setState(targetId, prev.copy(isOn = clamped > 0.004f, brightness = clamped))
+        val shouldTurnOn = clamped >= BrightnessRampMath.POWER_ON_THRESHOLD
+        val prev = _states.value[targetId] ?: LightState(isOn = shouldTurnOn, brightness = if (shouldTurnOn) clamped else 0f)
+        setState(
+            targetId,
+            prev.copy(
+                isOn = shouldTurnOn,
+                brightness = if (shouldTurnOn) clamped else 0f,
+            ),
+        )
     }
 
     override suspend fun setColorXy(targetId: String, cieX: Float, cieY: Float) {

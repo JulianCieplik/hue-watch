@@ -44,6 +44,13 @@ data class PersistedSettings(
  * Pure outbox & server reconciliation rules for `PersistedSettings.savedScenes`.
  */
 object SceneSyncReconciler {
+    private val BROWSE_ORDER_COMPARATOR = compareByDescending<MoodScene> { it.effectiveCreatedAtMs() }
+        .thenBy { it.title.lowercase() }
+        .thenBy { it.id }
+
+    fun sortBrowseOrder(scenes: List<MoodScene>): List<MoodScene> =
+        scenes.sortedWith(BROWSE_ORDER_COMPARATOR)
+
     fun upsertLocalPendingScene(
         existingScenes: List<MoodScene>,
         newScene: MoodScene,
@@ -51,65 +58,95 @@ object SceneSyncReconciler {
         val pendingScene = newScene.copy(
             anchorProfile = AnchorId.COUCH,
             pendingSync = true,
+            createdAtMs = newScene.effectiveCreatedAtMs(),
         )
         val filtered = existingScenes.filterNot { it.id == pendingScene.id }
-        return listOf(pendingScene) + filtered
+        return sortBrowseOrder(listOf(pendingScene) + filtered)
     }
 
     fun markSceneSynced(
         existingScenes: List<MoodScene>,
         clientId: String,
         serverScene: MoodScene? = null,
-    ): List<MoodScene> = existingScenes.map { existing ->
-        if (existing.id != clientId) {
-            existing
-        } else if (serverScene != null) {
-            existing.copy(
-                anchorProfile = AnchorId.COUCH,
-                pendingSync = false,
-                useCount = serverScene.useCount,
-                createdAt = serverScene.createdAt ?: existing.createdAt,
-                lastUsedAt = serverScene.lastUsedAt ?: existing.lastUsedAt,
-            )
-        } else {
-            existing.copy(anchorProfile = AnchorId.COUCH, pendingSync = false)
-        }
-    }
+    ): List<MoodScene> = sortBrowseOrder(
+        existingScenes.map { existing ->
+            if (existing.id != clientId) {
+                existing
+            } else if (serverScene != null) {
+                val resolvedCreatedAt = serverScene.createdAt ?: existing.createdAt
+                val resolvedCreatedAtMs = serverScene.effectiveCreatedAtMs().takeIf { it > 0L }
+                    ?: existing.effectiveCreatedAtMs()
+                existing.copy(
+                    anchorProfile = AnchorId.COUCH,
+                    pendingSync = false,
+                    useCount = serverScene.useCount,
+                    createdAt = resolvedCreatedAt,
+                    createdAtMs = resolvedCreatedAtMs,
+                    lastUsedAt = serverScene.lastUsedAt ?: existing.lastUsedAt,
+                )
+            } else {
+                existing.copy(
+                    anchorProfile = AnchorId.COUCH,
+                    pendingSync = false,
+                    createdAtMs = existing.effectiveCreatedAtMs(),
+                )
+            }
+        },
+    )
 
     /**
      * Replaces local `pendingSync == false` entries with [serverScenes] (propagating server-side
-     * deletions) while preserving any local `pendingSync == true` entries not yet returned by server.
+     * deletions) while preserving any local `pendingSync == true` entries not yet returned by server,
+     * and orders the browse list stably by `createdAt DESC, title ASC, id ASC` so usage updates
+     * never jump selected moods to index 0.
      */
     fun reconcileWithServer(
         localScenes: List<MoodScene>,
         serverScenes: List<MoodScene>,
     ): List<MoodScene> {
+        val localById = localScenes.associateBy { it.id }
         val normalizedServer = serverScenes
             .distinctBy { it.id }
-            .map {
-                it.copy(anchorProfile = AnchorId.COUCH, pendingSync = false)
+            .map { server ->
+                val local = localById[server.id]
+                val resolvedCreatedAt = server.createdAt ?: local?.createdAt
+                val resolvedCreatedAtMs = server.effectiveCreatedAtMs().takeIf { it > 0L }
+                    ?: local?.effectiveCreatedAtMs()
+                    ?: 0L
+                server.copy(
+                    anchorProfile = AnchorId.COUCH,
+                    pendingSync = false,
+                    createdAt = resolvedCreatedAt,
+                    createdAtMs = resolvedCreatedAtMs,
+                )
             }
         val serverIds = normalizedServer.map { it.id }.toSet()
         val survivingPending = localScenes
             .filter { it.pendingSync && it.id !in serverIds }
             .distinctBy { it.id }
-        return survivingPending + normalizedServer
+            .map { it.copy(createdAtMs = it.effectiveCreatedAtMs()) }
+        return sortBrowseOrder(survivingPending + normalizedServer)
     }
 
     fun updateSceneUsage(
         existingScenes: List<MoodScene>,
         updatedScene: MoodScene,
-    ): List<MoodScene> = existingScenes.map { existing ->
-        if (existing.id == updatedScene.id) {
-            existing.copy(
-                useCount = updatedScene.useCount,
-                lastUsedAt = updatedScene.lastUsedAt ?: existing.lastUsedAt,
-                pendingSync = false,
-            )
-        } else {
-            existing
-        }
-    }
+    ): List<MoodScene> = sortBrowseOrder(
+        existingScenes.map { existing ->
+            if (existing.id == updatedScene.id) {
+                existing.copy(
+                    useCount = updatedScene.useCount,
+                    lastUsedAt = updatedScene.lastUsedAt ?: existing.lastUsedAt,
+                    createdAt = existing.createdAt ?: updatedScene.createdAt,
+                    createdAtMs = existing.effectiveCreatedAtMs().takeIf { it > 0L }
+                        ?: updatedScene.effectiveCreatedAtMs(),
+                    pendingSync = false,
+                )
+            } else {
+                existing
+            }
+        },
+    )
 }
 
 interface MoodSceneStore {
@@ -310,7 +347,7 @@ object SettingsCodec {
         return settings.copy(
             activeAnchor = AnchorId.COUCH,
             profiles = mapOf(AnchorId.COUCH to alignedCouch),
-            savedScenes = cleanedScenes,
+            savedScenes = SceneSyncReconciler.sortBrowseOrder(cleanedScenes),
         )
     }
 
@@ -372,7 +409,8 @@ class ProfileRepository internal constructor(
             (SettingsCodec.hasLegacyScenesMissingIds(raw) || SettingsCodec.needsSceneIdBackfill(decoded))
         val needsMigration = needsCleanReset || needsIdBackfill || SettingsCodec.needsMacMigration(decoded)
         if (!needsMigration) {
-            return decoded
+            val sorted = SceneSyncReconciler.sortBrowseOrder(decoded.savedScenes)
+            return if (sorted == decoded.savedScenes) decoded else decoded.copy(savedScenes = sorted)
         }
         var resolvedSettings = SettingsCodec.migrateIfNeeded(
             decoded,
@@ -394,8 +432,10 @@ class ProfileRepository internal constructor(
                     applyCleanMoodResetV1 = needsCleanReset,
                 )
             }
-            resolvedSettings = source
-            mutablePrefs[settingsKey] = SettingsCodec.encodeSettings(source)
+            resolvedSettings = source.copy(
+                savedScenes = SceneSyncReconciler.sortBrowseOrder(source.savedScenes),
+            )
+            mutablePrefs[settingsKey] = SettingsCodec.encodeSettings(resolvedSettings)
         }
         if (needsCleanReset) {
             migrationFlags.markCleanMoodResetV1Applied()
@@ -503,14 +543,17 @@ class ProfileRepository internal constructor(
 
     override suspend fun getSavedScenes(): List<MoodScene> = migrationMutex.withLock {
         val prefs = dataStore.data.firstOrNull() ?: return@withLock emptyList()
-        migrateAndResolveLocked(prefs).savedScenes
+        SceneSyncReconciler.sortBrowseOrder(migrateAndResolveLocked(prefs).savedScenes)
     }
 
     suspend fun saveScene(scene: MoodScene) {
-        val couchScene = scene.copy(anchorProfile = AnchorId.COUCH)
+        val couchScene = scene.copy(
+            anchorProfile = AnchorId.COUCH,
+            createdAtMs = scene.effectiveCreatedAtMs(),
+        )
         updateSettings { current ->
             val filtered = current.savedScenes.filterNot { it.id == couchScene.id }
-            current.copy(savedScenes = listOf(couchScene) + filtered)
+            current.copy(savedScenes = SceneSyncReconciler.sortBrowseOrder(listOf(couchScene) + filtered))
         }
     }
 

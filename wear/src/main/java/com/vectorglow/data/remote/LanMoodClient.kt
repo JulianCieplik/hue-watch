@@ -391,6 +391,7 @@ object MoodWireMapper {
             pendingSync = false,
             useCount = dto.useCount,
             createdAt = dto.createdAt,
+            createdAtMs = MoodScene.parseIsoTimestampMs(dto.createdAt),
             lastUsedAt = dto.lastUsedAt,
         )
     }

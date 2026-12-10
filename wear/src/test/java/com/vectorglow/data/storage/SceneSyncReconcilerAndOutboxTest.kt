@@ -190,7 +190,7 @@ class SceneSyncReconcilerAndOutboxTest {
             serverScenes = listOf(syncedKept, newFromServer),
         )
         assertEquals(
-            listOf(pendingOffline.id, syncedKept.id, newFromServer.id),
+            listOf(syncedKept.id, pendingOffline.id, newFromServer.id),
             afterFirstPull.map { it.id },
         )
         assertTrue(afterFirstPull.first { it.id == pendingOffline.id }.pendingSync)
@@ -214,12 +214,14 @@ class SceneSyncReconcilerAndOutboxTest {
             title = "Cozy Glow",
             paletteHex = listOf("#FF8C42", "#FFB563", "#3D2B56"),
             assignments = listOf(LightAssignment("MAC_1", "left", "#FF8C42", 0.7f, true)),
+            createdAtMs = 1_000L,
         )
         val moodB = MoodScene(
             id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             title = "Cozy Glow",
             paletteHex = listOf("#FF5A1F", "#FF9E2C", "#D9480F"),
             assignments = listOf(LightAssignment("MAC_1", "left", "#FF5A1F", 0.6f, true)),
+            createdAtMs = 2_000L,
         )
 
         val step1 = SceneSyncReconciler.upsertLocalPendingScene(emptyList(), moodA)
@@ -227,6 +229,61 @@ class SceneSyncReconcilerAndOutboxTest {
         assertEquals(2, step2.size)
         assertTrue(step2.all { it.pendingSync })
         assertEquals(listOf(moodB.id, moodA.id), step2.map { it.id })
+    }
+
+    @Test
+    fun `reconcileWithServer orders moods by createdAt DESC tie-broken by title ASC then id ASC and keeps tapped older mood at fixed index`() {
+        val newest = MoodScene(
+            id = "id-newest",
+            title = "Zebra Dusk",
+            paletteHex = listOf("#FF8C42", "#FFB563", "#3D2B56"),
+            createdAt = "2026-12-10T12:00:00Z",
+        )
+        val tieAlpha = MoodScene(
+            id = "id-tie-b",
+            title = "Alpha Dawn",
+            paletteHex = listOf("#FF8C42", "#FFB563", "#3D2B56"),
+            createdAt = "2026-12-10T10:00:00+00:00",
+        )
+        val tieBeta = MoodScene(
+            id = "id-tie-a",
+            title = "beta glow",
+            paletteHex = listOf("#FF8C42", "#FFB563", "#3D2B56"),
+            createdAt = "2026-12-10T10:00:00Z",
+        )
+        val legacyOldest = MoodScene(
+            id = "id-legacy",
+            title = "Aardvark Legacy",
+            paletteHex = listOf("#FF8C42", "#FFB563", "#3D2B56"),
+            createdAt = null,
+        )
+
+        // Feed intentionally scrambled server list (e.g., server's last_used_at DESC order)
+        val reconciled = SceneSyncReconciler.reconcileWithServer(
+            localScenes = emptyList(),
+            serverScenes = listOf(legacyOldest, tieBeta, newest, tieAlpha),
+        )
+        assertEquals(
+            listOf("id-newest", "id-tie-b", "id-tie-a", "id-legacy"),
+            reconciled.map { it.id },
+        )
+        assertEquals(0L, reconciled.last().effectiveCreatedAtMs())
+
+        // Tapping/using the older mood (tieBeta at index 2) updates useCount/lastUsedAt WITHOUT moving it to index 0
+        val afterUse = SceneSyncReconciler.updateSceneUsage(
+            existingScenes = reconciled,
+            updatedScene = tieBeta.copy(
+                useCount = 9,
+                lastUsedAt = "2026-12-10T19:00:00Z",
+            ),
+        )
+        assertEquals(
+            listOf("id-newest", "id-tie-b", "id-tie-a", "id-legacy"),
+            afterUse.map { it.id },
+        )
+        assertEquals(2, afterUse.indexOfFirst { it.id == "id-tie-a" })
+        assertEquals(9, afterUse[2].useCount)
+        assertEquals("2026-12-10T19:00:00Z", afterUse[2].lastUsedAt)
     }
 
     @Test

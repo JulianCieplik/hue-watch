@@ -1,5 +1,9 @@
 package com.vectorglow.data.model
 
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.math.sqrt
 import kotlinx.serialization.SerialName
@@ -206,9 +210,30 @@ data class MoodScene(
     @SerialName("use_count") val useCount: Int = 1,
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("last_used_at") val lastUsedAt: String? = null,
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
 ) {
     fun effectiveWirePaletteHex(): List<String> =
         if (wirePaletteHex.isNotEmpty()) wirePaletteHex else paletteHex
+
+    fun effectiveCreatedAtMs(): Long {
+        val parsed = parseIsoTimestampMs(createdAt)
+        return when {
+            parsed > 0L -> parsed
+            createdAtMs > 0L -> createdAtMs
+            else -> 0L
+        }
+    }
+
+    companion object {
+        fun parseIsoTimestampMs(raw: String?): Long {
+            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
+            return runCatching { Instant.parse(clean).toEpochMilli() }
+                .recoverCatching { OffsetDateTime.parse(clean).toInstant().toEpochMilli() }
+                .recoverCatching { LocalDateTime.parse(clean).toInstant(ZoneOffset.UTC).toEpochMilli() }
+                .getOrDefault(0L)
+                .coerceAtLeast(0L)
+        }
+    }
 }
 
 enum class ConnectionStatus {

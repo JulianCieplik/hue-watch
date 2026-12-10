@@ -148,6 +148,9 @@ class MainActivity : ComponentActivity() {
                                     onBeforeVoiceLaunch = viewModel::notifyVoiceLaunchFeedback,
                                     onVoiceTranscript = viewModel::generateMoodFromTranscript,
                                     onVoiceUnavailable = viewModel::onVoiceRecognitionUnavailable,
+                                    onBrightnessHoldStart = { viewModel.onBrightnessHoldStart(scene = null) },
+                                    onBrightnessHoldUpdate = viewModel::onBrightnessHoldUpdate,
+                                    onBrightnessHoldEnd = viewModel::onBrightnessHoldEnd,
                                 )
                                 VectorGlowViewModel.PAGE_MOOD_BROWSER -> MoodBrowserScreen(
                                     uiState = uiState,
@@ -160,6 +163,9 @@ class MainActivity : ComponentActivity() {
                                     onConfirmSearchMatch = viewModel::confirmBrowserSearchMatch,
                                     onCancelSearch = viewModel::cancelBrowserSearch,
                                     onGenerateFromSearch = viewModel::generateFromBrowserSearch,
+                                    onBrightnessHoldStart = { scene -> viewModel.onBrightnessHoldStart(scene = scene) },
+                                    onBrightnessHoldUpdate = viewModel::onBrightnessHoldUpdate,
+                                    onBrightnessHoldEnd = viewModel::onBrightnessHoldEnd,
                                 )
                                 VectorGlowViewModel.PAGE_BULB_MAPPER -> BulbMapperScreen(
                                     uiState = uiState,

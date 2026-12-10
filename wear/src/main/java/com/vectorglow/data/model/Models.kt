@@ -1,5 +1,6 @@
 package com.vectorglow.data.model
 
+import java.util.UUID
 import kotlin.math.sqrt
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -173,16 +174,42 @@ data class LightAssignment(
 )
 
 /**
- * Structured lighting scene aligned with Phase 2 Gemini/Postgres `{ title, palette_hex, assignments }`.
+ * Room-agnostic Stage 2 assignment wire item matching FastAPI `AssignmentSchema`:
+ * `area` in `"Left" | "Center" | "Right"`, snake_case `palette_index`, integer `brightness` 1..100,
+ * and uppercase `#RRGGBB` `hex`.
+ */
+@Serializable
+data class ZoneAssignmentWire(
+    val area: String,
+    val hex: String,
+    @SerialName("palette_index") val paletteIndex: Int,
+    val brightness: Int,
+)
+
+/**
+ * Structured lighting scene aligned with Phase 2 Gemini/Postgres `{ title, palette_hex, assignments }`,
+ * storing room-agnostic Stage 2 wire fields + client UUIDv4 + `pending_sync` flag alongside mapped
+ * BLE bulb assignments.
  */
 @Serializable
 data class MoodScene(
     val title: String,
     @SerialName("palette_hex") val paletteHex: List<String>,
-    val assignments: List<LightAssignment>,
+    val assignments: List<LightAssignment> = emptyList(),
     @SerialName("anchor_profile") val anchorProfile: AnchorId? = null,
     val transcript: String? = null,
-)
+    val id: String = UUID.randomUUID().toString(),
+    @SerialName("scene_description") val sceneDescription: String? = null,
+    @SerialName("wire_palette_hex") val wirePaletteHex: List<String> = emptyList(),
+    @SerialName("zone_assignments") val zoneAssignments: List<ZoneAssignmentWire> = emptyList(),
+    @SerialName("pending_sync") val pendingSync: Boolean = false,
+    @SerialName("use_count") val useCount: Int = 1,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("last_used_at") val lastUsedAt: String? = null,
+) {
+    fun effectiveWirePaletteHex(): List<String> =
+        if (wirePaletteHex.isNotEmpty()) wirePaletteHex else paletteHex
+}
 
 enum class ConnectionStatus {
     DISCONNECTED,

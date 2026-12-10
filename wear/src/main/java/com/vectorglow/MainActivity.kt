@@ -34,6 +34,7 @@ import com.vectorglow.ui.AimingScreen
 import com.vectorglow.ui.AnimationScreen
 import com.vectorglow.ui.BulbMapperScreen
 import com.vectorglow.ui.CalibrationScreen
+import com.vectorglow.ui.MoodBrowserScreen
 import com.vectorglow.ui.PaletteScreen
 import com.vectorglow.ui.VectorGlowViewModel
 import com.vectorglow.ui.theme.NightPalette
@@ -102,7 +103,7 @@ class MainActivity : ComponentActivity() {
             }
 
             VectorGlowTheme {
-                val pagerState = rememberPagerState(pageCount = { 5 })
+                val pagerState = rememberPagerState(pageCount = { 6 })
                 val coroutineScope = rememberCoroutineScope()
 
                 LaunchedEffect(pagerState.currentPage) {
@@ -125,7 +126,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxSize(),
                         ) { page ->
                             when (page) {
-                                0 -> AimingScreen(
+                                VectorGlowViewModel.PAGE_AIMING -> AimingScreen(
                                     uiState = uiState,
                                     onCenterTap = viewModel::onAimingScreenTap,
                                     onSelectDemoBulb = viewModel::setDemoAimAngle,
@@ -133,13 +134,13 @@ class MainActivity : ComponentActivity() {
                                     onTogglePower = viewModel::toggleLightPower,
                                     onOpenCalibration = {
                                         coroutineScope.launch {
-                                            pagerState.animateScrollToPage(3)
+                                            pagerState.animateScrollToPage(VectorGlowViewModel.PAGE_CALIBRATION)
                                         }
                                     },
                                 )
-                                1 -> PaletteScreen(
+                                VectorGlowViewModel.PAGE_PALETTE -> PaletteScreen(
                                     uiState = uiState,
-                                    isPageActive = pagerState.currentPage == 1,
+                                    isPageActive = pagerState.currentPage == VectorGlowViewModel.PAGE_PALETTE,
                                     onRotateDelta = viewModel::rotatePaletteByDelta,
                                     onTogglePinMode = viewModel::togglePalettePinMode,
                                     onSelectTarget = viewModel::selectPaletteTarget,
@@ -148,13 +149,25 @@ class MainActivity : ComponentActivity() {
                                     onVoiceTranscript = viewModel::generateMoodFromTranscript,
                                     onVoiceUnavailable = viewModel::onVoiceRecognitionUnavailable,
                                 )
-                                2 -> BulbMapperScreen(
+                                VectorGlowViewModel.PAGE_MOOD_BROWSER -> MoodBrowserScreen(
+                                    uiState = uiState,
+                                    isPageActive = pagerState.currentPage == VectorGlowViewModel.PAGE_MOOD_BROWSER,
+                                    onSelectMood = viewModel::selectScenePreset,
+                                    onBeforeVoiceSearchLaunch = viewModel::onBrowserVoiceLaunch,
+                                    onVoiceSearchTranscript = viewModel::searchBrowserMoods,
+                                    onVoiceSearchCancelled = viewModel::onBrowserVoiceCancelled,
+                                    onVoiceUnavailable = viewModel::onBrowserVoiceUnavailable,
+                                    onConfirmSearchMatch = viewModel::confirmBrowserSearchMatch,
+                                    onCancelSearch = viewModel::cancelBrowserSearch,
+                                    onGenerateFromSearch = viewModel::generateFromBrowserSearch,
+                                )
+                                VectorGlowViewModel.PAGE_BULB_MAPPER -> BulbMapperScreen(
                                     uiState = uiState,
                                     onPulseBulb = viewModel::pulseBulb,
                                     onZoneCrossedHaptic = viewModel::onMapperZoneCrossed,
                                     onSaveLayout = viewModel::saveMappedLayout,
                                 )
-                                3 -> CalibrationScreen(
+                                VectorGlowViewModel.PAGE_CALIBRATION -> CalibrationScreen(
                                     uiState = uiState,
                                     hasBlePermissions = hasBlePermissions,
                                     onSelectAxis = viewModel::setForearmAxis,
@@ -173,7 +186,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 else -> AnimationScreen(
                                     uiState = uiState,
-                                    isPageActive = pagerState.currentPage == 4,
+                                    isPageActive = pagerState.currentPage == VectorGlowViewModel.PAGE_ANIMATION,
                                     onSelectMode = viewModel::setAnimationMode,
                                     onTogglePlay = viewModel::toggleAnimationRunning,
                                     onCycleTimer = viewModel::setAutoStopMinutes,

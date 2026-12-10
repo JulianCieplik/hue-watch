@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.hierarchicalFocusGroup
+import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
@@ -145,11 +147,13 @@ fun PaletteScreen(
     }
 
     val scenes = uiState.settings.savedScenes
-    val nextScene = remember(scenes, palette.id, palette.title) {
+    val nextScene = remember(scenes, uiState.activeMoodId, palette.id, palette.title) {
         if (scenes.isEmpty()) {
             null
         } else {
-            val idx = scenes.indexOfFirst { it.title == palette.title }
+            val idx = uiState.activeMoodId?.let { activeId ->
+                scenes.indexOfFirst { it.id == activeId }
+            }?.takeIf { it >= 0 } ?: scenes.indexOfFirst { it.title == palette.title }
             scenes.getOrNull((idx + 1).mod(scenes.size))
         }
     }
@@ -158,19 +162,21 @@ fun PaletteScreen(
         timeText = { TimeText() },
         modifier = Modifier
             .fillMaxSize()
-            .background(NightPalette.Black),
+            .background(NightPalette.Black)
+            .hierarchicalFocusGroup(active = isPageActive),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(NightPalette.Black)
+                .requestFocusOnHierarchyActive()
                 .onRotaryScrollEvent { event ->
-                    val pixels = if (event.verticalScrollPixels != 0f) {
-                        event.verticalScrollPixels
-                    } else {
-                        event.horizontalScrollPixels
-                    }
-                    onRotateDelta(pixels / 900f)
+                    val delta = PaletteRotaryPolicy.rotaryDeltaOrNull(
+                        isPageActive = isPageActive,
+                        verticalScrollPixels = event.verticalScrollPixels,
+                        horizontalScrollPixels = event.horizontalScrollPixels,
+                    ) ?: return@onRotaryScrollEvent false
+                    onRotateDelta(delta)
                     true
                 }
                 .focusRequester(focusRequester)

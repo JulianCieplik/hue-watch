@@ -24,6 +24,8 @@ import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.hierarchicalFocusGroup
+import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
@@ -54,13 +56,16 @@ fun AnimationScreen(
         timeText = { TimeText() },
         modifier = Modifier
             .fillMaxSize()
-            .background(NightPalette.Black),
+            .background(NightPalette.Black)
+            .hierarchicalFocusGroup(active = isPageActive),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(NightPalette.Black)
+                .requestFocusOnHierarchyActive()
                 .onRotaryScrollEvent { event ->
+                    if (!isPageActive) return@onRotaryScrollEvent false
                     onRotaryScrub(event.verticalScrollPixels / 1100f)
                     true
                 }

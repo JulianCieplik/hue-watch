@@ -13,8 +13,11 @@ import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.ForearmAxis
 import com.vectorglow.data.model.LightTarget
 import com.vectorglow.data.model.MoodScene
+import com.vectorglow.data.model.RoomZone
 import com.vectorglow.data.model.Vec3
 import com.vectorglow.domain.animation.CyclicPalette
+import com.vectorglow.domain.gesture.ZoneTargeting
+import com.vectorglow.domain.math.SpatialFieldProjector
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -216,6 +219,16 @@ object SettingsCodec {
      * (including missing keys, JSON `null`, or blank IDs) so DataStore can persist stable
      * backfilled IDs once without touching `COUCH` calibration.
      */
+    fun hasLegacyMissingZoneVectors(rawJson: String?): Boolean {
+        if (rawJson.isNullOrBlank()) return false
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val profiles = root.optJSONObject("profiles") ?: return false
+            val couch = profiles.optJSONObject("COUCH") ?: return false
+            !couch.has("zone_vectors")
+        }.getOrDefault(false)
+    }
+
     fun hasLegacyScenesMissingIds(rawJson: String?): Boolean {
         if (rawJson.isNullOrBlank()) return false
         return runCatching {
@@ -297,7 +310,14 @@ object SettingsCodec {
      *   while normalizing `pinnedPaletteOffset` to the clean 12 / 4 / 8 (`120°`) layout.
      */
     fun migrateForCleanMoodResetV1(settings: PersistedSettings): PersistedSettings {
-        val alignedCouch = normalizeCouchProfile(settings.profiles[AnchorId.COUCH])
+        val rawCouch = settings.profiles[AnchorId.COUCH]
+        val alignedCouch = normalizeCouchProfile(rawCouch).let { couch ->
+            if (rawCouch != null && !containsLegacyDummyMac(rawCouch.targets)) {
+                ZoneTargeting.backfillMissingZoneVectors(couch)
+            } else {
+                couch
+            }
+        }
         return settings.copy(
             activeAnchor = AnchorId.COUCH,
             profiles = mapOf(AnchorId.COUCH to alignedCouch),
@@ -313,18 +333,25 @@ object SettingsCodec {
     fun migrateIfNeeded(
         settings: PersistedSettings,
         applyCleanMoodResetV1: Boolean = false,
+        backfillZoneVectorsFromTargets: Boolean = false,
     ): PersistedSettings {
         if (applyCleanMoodResetV1) {
             return migrateForCleanMoodResetV1(settings)
         }
         val needsMac = needsMacMigration(settings)
         val needsIds = needsSceneIdBackfill(settings)
-        if (!needsMac && !needsIds) return settings
+        if (!needsMac && !needsIds && !backfillZoneVectorsFromTargets) return settings
 
         val alignedCouch = if (needsMac) {
             normalizeCouchProfile(settings.profiles[AnchorId.COUCH])
         } else {
             settings.profiles[AnchorId.COUCH] ?: normalizeCouchProfile(null)
+        }.let { couch ->
+            if (backfillZoneVectorsFromTargets || needsMac) {
+                ZoneTargeting.backfillMissingZoneVectors(couch)
+            } else {
+                couch
+            }
         }
         val cleanedScenes = settings.savedScenes
             .let { scenes ->
@@ -407,7 +434,8 @@ class ProfileRepository internal constructor(
         val needsCleanReset = !migrationFlags.isCleanMoodResetV1Applied()
         val needsIdBackfill = !needsCleanReset &&
             (SettingsCodec.hasLegacyScenesMissingIds(raw) || SettingsCodec.needsSceneIdBackfill(decoded))
-        val needsMigration = needsCleanReset || needsIdBackfill || SettingsCodec.needsMacMigration(decoded)
+        val needsZoneBackfill = !needsCleanReset && SettingsCodec.hasLegacyMissingZoneVectors(raw)
+        val needsMigration = needsCleanReset || needsIdBackfill || needsZoneBackfill || SettingsCodec.needsMacMigration(decoded)
         if (!needsMigration) {
             val sorted = SceneSyncReconciler.sortBrowseOrder(decoded.savedScenes)
             return if (sorted == decoded.savedScenes) decoded else decoded.copy(savedScenes = sorted)
@@ -415,6 +443,7 @@ class ProfileRepository internal constructor(
         var resolvedSettings = SettingsCodec.migrateIfNeeded(
             decoded,
             applyCleanMoodResetV1 = needsCleanReset,
+            backfillZoneVectorsFromTargets = needsZoneBackfill,
         )
         dataStore.edit { mutablePrefs ->
             val latestRaw = mutablePrefs[settingsKey]
@@ -430,6 +459,7 @@ class ProfileRepository internal constructor(
                 SettingsCodec.migrateIfNeeded(
                     latestDecoded,
                     applyCleanMoodResetV1 = needsCleanReset,
+                    backfillZoneVectorsFromTargets = needsZoneBackfill,
                 )
             }
             resolvedSettings = source.copy(
@@ -452,26 +482,105 @@ class ProfileRepository internal constructor(
         updateSettings { it.copy(backendBaseUrlOverride = cleaned) }
     }
 
-    suspend fun saveCalibratedVector(
-        targetId: String,
+    suspend fun saveCalibratedZoneVector(
+        zone: RoomZone,
         calibratedVector: Vec3,
     ) {
+        val normalizedVec = calibratedVector.normalized()
+        if (normalizedVec == Vec3.ZERO) return
+
         updateSettings { current ->
             val profile = current.profiles[AnchorId.COUCH]
                 ?: DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
+            val updatedZoneVectors = profile.zoneVectors + (zone to normalizedVec)
             val updatedTargets = profile.targets.map { target ->
-                if (target.id == targetId) {
-                    target.copy(directionVector = calibratedVector.normalized())
+                if (RoomZone.forTarget(target) == zone) {
+                    target.copy(directionVector = normalizedVec)
                 } else {
                     target
                 }
             }
-            val projected = DefaultProfiles.withProjectedCoordinates(
-                profile.copy(targets = updatedTargets),
+            val updatedProfile = profile.copy(
+                id = AnchorId.COUCH,
+                targets = updatedTargets,
+                zoneVectors = updatedZoneVectors,
             )
             current.copy(
                 activeAnchor = AnchorId.COUCH,
-                profiles = mapOf(AnchorId.COUCH to projected),
+                profiles = mapOf(AnchorId.COUCH to updatedProfile),
+            )
+        }
+    }
+
+    suspend fun saveCalibratedVector(
+        targetId: String,
+        calibratedVector: Vec3,
+    ) {
+        val normalizedId = targetId.trim().uppercase()
+        if (normalizedId.isEmpty()) return
+        val normalizedVec = calibratedVector.normalized()
+        if (normalizedVec == Vec3.ZERO) return
+
+        updateSettings { current ->
+            val profile = current.profiles[AnchorId.COUCH]
+                ?: DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
+            var matched = false
+            val updatedTargets = profile.targets.map { target ->
+                if (target.id.trim().uppercase() == normalizedId) {
+                    matched = true
+                    target.copy(
+                        id = normalizedId,
+                        directionVector = normalizedVec,
+                    )
+                } else {
+                    target
+                }
+            }.let { list ->
+                if (matched) {
+                    list
+                } else {
+                    val coord = DefaultProfiles.presetZoneCoordinate(list.size)
+                    val area = DefaultProfiles.areaTagForUx(coord.uX)
+                    list + LightTarget(
+                        id = normalizedId,
+                        name = DefaultProfiles.displayNameForUx(coord.uX),
+                        areaTag = area,
+                        directionVector = normalizedVec,
+                        pinnedPaletteOffset = CyclicPalette.defaultPinOffsetForZone(area),
+                        coordinate = coord,
+                    )
+                }
+            }
+
+            // Preserve any existing mapped (u_x, w_y) room coordinates; only project targets missing coordinates.
+            val finalTargets = if (updatedTargets.all { it.coordinate != null }) {
+                updatedTargets
+            } else {
+                val projected = SpatialFieldProjector.project(updatedTargets)
+                    .associateBy { it.id.trim().uppercase() }
+                updatedTargets.mapIndexed { idx, target ->
+                    if (target.coordinate != null) {
+                        target
+                    } else {
+                        val coord = projected[target.id.trim().uppercase()]?.coordinate
+                            ?: DefaultProfiles.presetZoneCoordinate(idx)
+                        val area = DefaultProfiles.areaTagForUx(coord.uX)
+                        target.copy(
+                            coordinate = coord,
+                            areaTag = area,
+                            name = DefaultProfiles.displayNameForUx(coord.uX),
+                            pinnedPaletteOffset = CyclicPalette.defaultPinOffsetForZone(area),
+                        )
+                    }
+                }
+            }
+            val updatedProfile = profile.copy(
+                id = AnchorId.COUCH,
+                targets = finalTargets,
+            )
+            current.copy(
+                activeAnchor = AnchorId.COUCH,
+                profiles = mapOf(AnchorId.COUCH to updatedProfile),
             )
         }
     }
@@ -503,37 +612,55 @@ class ProfileRepository internal constructor(
     }
 
     suspend fun ensureTargetsPopulated(targetsByMac: List<String>) {
-        if (targetsByMac.isEmpty()) return
+        val normalizedIncoming = targetsByMac
+            .map { it.trim().uppercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (normalizedIncoming.isEmpty()) return
+
+        val incomingSet = normalizedIncoming.toSet()
         updateSettings { current ->
             val profile = current.profiles[AnchorId.COUCH]
                 ?: DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
-            val existingById = profile.targets.associateBy { it.id.uppercase() }
-            val missing = targetsByMac
-                .map { it.uppercase() }
-                .filter { it !in existingById }
-            val updatedProfile = if (missing.isEmpty()) {
-                profile
-            } else {
-                val combined = profile.targets.toMutableList()
-                missing.forEach { mac ->
-                    val slotIdx = combined.size
-                    val coord = DefaultProfiles.presetZoneCoordinate(slotIdx)
-                    val area = DefaultProfiles.areaTagForUx(coord.uX)
-                    combined += LightTarget(
-                        id = mac,
-                        name = DefaultProfiles.displayNameForUx(coord.uX),
-                        areaTag = area,
-                        directionVector = Vec3(
-                            (coord.uX - 0.5f) * 1.3f,
-                            0.72f,
-                            (coord.wY - 0.5f) * 1.1f,
-                        ).normalized(),
-                        pinnedPaletteOffset = CyclicPalette.defaultPinOffsetForZone(area),
-                        coordinate = coord,
-                    )
+            val hasRealBondedMacs = incomingSet.any { it !in DefaultProfiles.defaultLightIdSet } ||
+                profile.targets.any { it.id.trim().uppercase() !in DefaultProfiles.defaultLightIdSet }
+
+            // Drop unbonded default placeholder MACs once real bonded Hue MACs exist, while strictly
+            // preserving all saved/calibrated vectors and room coordinates for existing bulbs.
+            val survivingTargets = profile.targets.mapNotNull { target ->
+                val normalizedId = target.id.trim().uppercase()
+                val isUnbondedDefault = hasRealBondedMacs &&
+                    normalizedId in DefaultProfiles.defaultLightIdSet &&
+                    normalizedId !in incomingSet
+                if (isUnbondedDefault) {
+                    null
+                } else {
+                    if (target.id == normalizedId) target else target.copy(id = normalizedId)
                 }
-                profile.copy(targets = combined)
             }
+
+            val existingById = survivingTargets.associateBy { it.id }
+            val missing = normalizedIncoming.filter { it !in existingById }
+            val combined = survivingTargets.toMutableList()
+            missing.forEach { mac ->
+                val slotIdx = combined.size
+                val coord = DefaultProfiles.presetZoneCoordinate(slotIdx)
+                val area = DefaultProfiles.areaTagForUx(coord.uX)
+                combined += LightTarget(
+                    id = mac,
+                    name = DefaultProfiles.displayNameForUx(coord.uX),
+                    areaTag = area,
+                    directionVector = Vec3(
+                        (coord.uX - 0.5f) * 1.3f,
+                        0.72f,
+                        (coord.wY - 0.5f) * 1.1f,
+                    ).normalized(),
+                    pinnedPaletteOffset = CyclicPalette.defaultPinOffsetForZone(area),
+                    coordinate = coord,
+                )
+            }
+
+            val updatedProfile = profile.copy(id = AnchorId.COUCH, targets = combined)
             current.copy(
                 activeAnchor = AnchorId.COUCH,
                 profiles = mapOf(AnchorId.COUCH to updatedProfile),

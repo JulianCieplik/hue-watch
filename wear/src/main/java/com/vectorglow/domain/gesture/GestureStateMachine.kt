@@ -1,8 +1,11 @@
 package com.vectorglow.domain.gesture
 
 import com.vectorglow.data.model.AnchorId
+import com.vectorglow.data.model.AnchorProfile
+import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.LightState
 import com.vectorglow.data.model.LightTarget
+import com.vectorglow.data.model.RoomZone
 import com.vectorglow.data.model.Vec3
 import com.vectorglow.domain.math.VectorMath
 import kotlin.math.PI
@@ -54,7 +57,123 @@ data class GestureSnapshot(
     val inactivityRemainingMs: Long,
     val hapticCues: List<HapticCue>,
     val resumeProgress: Float = 0f,
-)
+) {
+    val lockedZone: RoomZone?
+        get() = RoomZone.fromAreaTag(lockedTargetId)
+
+    val bestCandidateZone: RoomZone?
+        get() = RoomZone.fromAreaTag(bestCandidateId)
+}
+
+/**
+ * Resolves `LEFT`, `CENTER`, `RIGHT` zone aim targets from an [AnchorProfile]'s saved `Map Lights`
+ * layout and persisted zone calibration vectors.
+ */
+object ZoneTargeting {
+
+    fun bulbsByZone(targets: List<LightTarget>): Map<RoomZone, List<LightTarget>> =
+        targets.groupBy { RoomZone.forTarget(it) }
+
+    fun bulbsInZone(profile: AnchorProfile, zone: RoomZone): List<LightTarget> =
+        profile.targets.filter { RoomZone.forTarget(it) == zone }
+
+    fun nonEmptyZones(profile: AnchorProfile): List<RoomZone> {
+        val grouped = bulbsByZone(profile.targets)
+        return RoomZone.entries.filter { !grouped[it].isNullOrEmpty() }
+    }
+
+    /**
+     * Returns the saved calibrated vector for [zone], or derives it from the normalized vector
+     * sum of bulbs currently mapped to [zone] when no explicit zone vector has been saved yet.
+     */
+    fun resolveZoneVector(profile: AnchorProfile, zone: RoomZone): Vec3? {
+        val explicit = profile.zoneVectors[zone]?.normalized()?.takeIf { it != Vec3.ZERO }
+        if (explicit != null) return explicit
+        val zoneBulbs = bulbsInZone(profile, zone)
+        if (zoneBulbs.isEmpty()) return null
+        return VectorMath.averageNormalizedVectors(zoneBulbs.map { it.directionVector })
+            .takeIf { it != Vec3.ZERO }
+    }
+
+    /**
+     * Backfills missing [AnchorProfile.zoneVectors] for all non-empty zones from the normalized
+     * vector sum of bulbs currently mapped to each zone.
+     */
+    fun backfillMissingZoneVectors(profile: AnchorProfile): AnchorProfile {
+        val updated = profile.zoneVectors.toMutableMap()
+        var changed = false
+        for (zone in nonEmptyZones(profile)) {
+            val existing = updated[zone]?.normalized()?.takeIf { it != Vec3.ZERO }
+            if (existing == null) {
+                val derived = resolveZoneVector(profile, zone)
+                if (derived != null) {
+                    updated[zone] = derived
+                    changed = true
+                }
+            }
+        }
+        return if (changed) profile.copy(zoneVectors = updated) else profile
+    }
+
+    /**
+     * Builds active [LightTarget] entries for [GestureStateMachine] — one per non-empty zone
+     * (`LEFT`, `CENTER`, `RIGHT`), skipping zones with 0 bulbs assigned in `Map Lights`.
+     */
+    fun buildZoneAimTargets(profile: AnchorProfile): List<LightTarget> {
+        val grouped = bulbsByZone(profile.targets)
+        return RoomZone.entries.mapNotNull { zone ->
+            val bulbs = grouped[zone].orEmpty()
+            if (bulbs.isEmpty()) return@mapNotNull null
+            val vector = resolveZoneVector(profile, zone) ?: return@mapNotNull null
+            val coordX = when (zone) {
+                RoomZone.LEFT -> 0.17f
+                RoomZone.CENTER -> 0.50f
+                RoomZone.RIGHT -> 0.83f
+            }
+            val coordY = when (zone) {
+                RoomZone.CENTER -> 0.80f
+                RoomZone.LEFT, RoomZone.RIGHT -> 0.45f
+            }
+            LightTarget(
+                id = zone.name,
+                name = zone.displayLabel,
+                areaTag = zone.areaTag,
+                directionVector = vector,
+                coneThresholdCos = bulbs.map { it.coneThresholdCos }.average().toFloat(),
+                unlockThresholdCos = bulbs.map { it.unlockThresholdCos }.average().toFloat(),
+                coordinate = BulbCoordinate(coordX, coordY),
+            )
+        }
+    }
+
+    /**
+     * Aggregates per-bulb [LightState]s into per-zone states (`"LEFT"`, `"CENTER"`, `"RIGHT"`)
+     * so [GestureStateMachine] initializes dimming from the zone's live average brightness.
+     */
+    fun aggregateZoneLightStates(
+        profile: AnchorProfile,
+        lightStates: Map<String, LightState>,
+    ): Map<String, LightState> {
+        val grouped = bulbsByZone(profile.targets)
+        val out = LinkedHashMap<String, LightState>(grouped.size)
+        for ((zone, bulbs) in grouped) {
+            if (bulbs.isEmpty()) continue
+            val states = bulbs.mapNotNull { lightStates[it.id] }
+            if (states.isEmpty()) continue
+            val anyOn = states.any { it.isOn && it.brightness > 0.004f }
+            val avgBrightness = if (anyOn) {
+                states.map { if (it.isOn) it.brightness.coerceIn(0f, 1f) else 0f }.average().toFloat()
+            } else {
+                0f
+            }
+            out[zone.name] = LightState(
+                isOn = anyOn,
+                brightness = avgBrightness.coerceIn(0f, 1f),
+            )
+        }
+        return out
+    }
+}
 
 /**
  * Pure deterministic Aiming -> Dimming -> Idle state machine with cone hysteresis, steady-hold

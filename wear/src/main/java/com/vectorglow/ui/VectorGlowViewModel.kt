@@ -14,14 +14,15 @@ import androidx.lifecycle.viewModelScope
 import com.vectorglow.BuildConfig
 import com.vectorglow.data.model.AnchorId
 import com.vectorglow.data.model.AnchorProfile
-import com.vectorglow.data.model.AnimationMode
 import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.ConnectionStatus
 import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.ForearmAxis
 import com.vectorglow.data.model.LightState
+import com.vectorglow.data.model.LightTarget
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.model.ProjectedLightPoint
+import com.vectorglow.data.model.RoomZone
 import com.vectorglow.data.model.Vec3
 import com.vectorglow.data.remote.AndroidWifiNetworkBinder
 import com.vectorglow.data.remote.LanMoodClient
@@ -30,35 +31,43 @@ import com.vectorglow.data.remote.MoodGenerator
 import com.vectorglow.data.remote.MoodGeneratorRepository
 import com.vectorglow.data.remote.MoodSearchMatch
 import com.vectorglow.data.remote.MoodSpatialMapper
+import com.vectorglow.data.remote.WifiNetworkBinder
 import com.vectorglow.data.storage.PersistedSettings
 import com.vectorglow.data.storage.ProfileRepository
 import com.vectorglow.data.storage.SceneSyncReconciler
+import com.vectorglow.domain.BrightnessRampMath
 import com.vectorglow.domain.animation.ColorSpace
 import com.vectorglow.domain.animation.CyclicPalette
-import com.vectorglow.domain.animation.SpatialAnimationEngine
+import com.vectorglow.domain.animation.RgbColor
 import com.vectorglow.domain.gesture.GestureConfig
 import com.vectorglow.domain.gesture.GestureMode
 import com.vectorglow.domain.gesture.GestureSnapshot
 import com.vectorglow.domain.gesture.GestureStateMachine
 import com.vectorglow.domain.gesture.HapticCue
+import com.vectorglow.domain.gesture.ZoneTargeting
 import com.vectorglow.domain.math.SpatialFieldProjector
 import com.vectorglow.domain.math.VectorMath
 import com.vectorglow.hardware.BleLightController
 import com.vectorglow.hardware.BondRequestResult
 import com.vectorglow.hardware.LightController
-import com.vectorglow.hardware.SimulatedLightController
 import com.vectorglow.sensor.OrientationTracker
 import kotlin.math.floor
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class PaletteRotationStep(
     val nextOffset: Float,
@@ -100,6 +109,106 @@ internal object PaletteRotaryPolicy {
     }
 }
 
+data class AimedZoneUiState(
+    val zone: RoomZone,
+    val displayLabel: String,
+    val colorArgb: Int,
+    val brightness: Float,
+    val isOn: Boolean,
+)
+
+internal object ZoneAimUiMath {
+    private val fallbackWarmRgb = RgbColor(1f, 0xBE / 255f, 0x6B / 255f)
+
+    fun computeAimedZoneState(
+        profile: AnchorProfile,
+        gesture: GestureSnapshot,
+        lightStates: Map<String, LightState>,
+        intendedLightStates: Map<String, LightState>,
+    ): AimedZoneUiState? {
+        val zone = gesture.lockedZone ?: return null
+        val zoneBulbs = ZoneTargeting.bulbsInZone(profile, zone)
+        if (zoneBulbs.isEmpty()) return null
+
+        var sumR = 0f
+        var sumG = 0f
+        var sumB = 0f
+        var sumBrightness = 0f
+        var anyOn = false
+
+        for (bulb in zoneBulbs) {
+            val st = intendedLightStates[bulb.id] ?: lightStates[bulb.id]
+            val rgb = if (st?.cieX != null && st.cieY != null) {
+                ColorSpace.cieXyToRgb(st.cieX, st.cieY, 1f)
+            } else {
+                fallbackWarmRgb
+            }
+            sumR += rgb.r
+            sumG += rgb.g
+            sumB += rgb.b
+
+            val bulbOn = st?.isOn ?: true
+            val bulbBrightness = if (bulbOn) (st?.brightness ?: 0.5f).coerceIn(0f, 1f) else 0f
+            if (bulbOn && bulbBrightness > 0.004f) {
+                anyOn = true
+            }
+            sumBrightness += bulbBrightness
+        }
+
+        val count = zoneBulbs.size.toFloat()
+        val avgColor = RgbColor(sumR / count, sumG / count, sumB / count)
+        val avgBrightness = (sumBrightness / count).coerceIn(0f, 1f)
+        val liveBrightness = if (gesture.mode == GestureMode.DIMMING && gesture.targetBrightness != null) {
+            gesture.targetBrightness.coerceIn(0f, 1f)
+        } else {
+            avgBrightness
+        }
+        val isOn = if (gesture.mode == GestureMode.DIMMING && gesture.targetBrightness != null) {
+            liveBrightness >= BrightnessRampMath.POWER_ON_THRESHOLD
+        } else {
+            anyOn && liveBrightness > 0.004f
+        }
+
+        return AimedZoneUiState(
+            zone = zone,
+            displayLabel = zone.displayLabel,
+            colorArgb = avgColor.toArgbInt(),
+            brightness = liveBrightness,
+            isOn = isOn,
+        )
+    }
+
+    fun resolveCalibrationZoneSelection(
+        profile: AnchorProfile,
+        preferred: RoomZone,
+    ): RoomZone {
+        val nonEmpty = ZoneTargeting.nonEmptyZones(profile)
+        if (nonEmpty.isEmpty()) return preferred
+        if (preferred in nonEmpty) return preferred
+        return nonEmpty.firstOrNull { profile.zoneVectors[it] == null || profile.zoneVectors[it] == Vec3.ZERO }
+            ?: nonEmpty.first()
+    }
+
+    fun nextUncalibratedNonEmptyZone(
+        profile: AnchorProfile,
+        justCalibrated: RoomZone,
+    ): RoomZone {
+        val nonEmpty = ZoneTargeting.nonEmptyZones(profile)
+        if (nonEmpty.isEmpty()) return justCalibrated
+        val startIdx = RoomZone.entries.indexOf(justCalibrated)
+        for (offset in 1..RoomZone.entries.size) {
+            val candidate = RoomZone.entries[(startIdx + offset) % RoomZone.entries.size]
+            if (candidate in nonEmpty) {
+                val vec = profile.zoneVectors[candidate]
+                if (vec == null || vec == Vec3.ZERO) {
+                    return candidate
+                }
+            }
+        }
+        return if (justCalibrated in nonEmpty) justCalibrated else nonEmpty.first()
+    }
+}
+
 enum class PalettePinMode {
     SINGLE_LIGHT_LOCK,
     HARMONY_ROTATION,
@@ -110,15 +219,16 @@ data class DiscoveredHueDevice(
     val macAddress: String,
     val bonded: Boolean,
     val bonding: Boolean = false,
+    val rssi: Int? = null,
 ) {
     val address: String get() = macAddress
 }
 
 data class VectorGlowUiState(
     val settings: PersistedSettings = PersistedSettings(),
+    val hasLoadedPersistedSettings: Boolean = false,
     val activePage: Int = 0,
     val keepScreenOn: Boolean = true,
-    val useBleHardware: Boolean = false,
     val sensorAvailable: Boolean = true,
     val sensorActive: Boolean = false,
     val liveVector: Vec3 = Vec3(0f, 1f, 0f),
@@ -137,6 +247,7 @@ data class VectorGlowUiState(
     ),
     val lightStates: Map<String, LightState> = emptyMap(),
     val intendedLightStates: Map<String, LightState> = emptyMap(),
+    val aimedZone: AimedZoneUiState? = null,
     val isBlackoutDipActive: Boolean = false,
     val connectionStates: Map<String, ConnectionStatus> = emptyMap(),
     // Palette state
@@ -152,20 +263,15 @@ data class VectorGlowUiState(
     val isSyncingMoods: Boolean = false,
     val browserServerOfflineBanner: String? = null,
     val activeBrightnessRamp: BrightnessRampUiState? = null,
-    // Animation state
-    val animationMode: AnimationMode = AnimationMode.LEFT_TO_RIGHT,
-    val isAnimating: Boolean = false,
-    val animationPhase: Float = 0f,
-    val cyclesPerSecond: Float = 0.20f,
-    val autoStopMinutes: Int = 30,
-    val remainingAnimationSeconds: Int = 30 * 60,
-    // Calibration state
+    // Calibration & BLE scan state
+    val selectedCalibrationZone: RoomZone = RoomZone.LEFT,
     val selectedCalibrationTargetId: String = DefaultProfiles.defaultLightIds.first(),
     val isCalibrating: Boolean = false,
     val calibrationProgress: Float = 0f,
     val calibrationSampleCount: Int = 0,
     val discoveredDevices: List<DiscoveredHueDevice> = emptyList(),
     val isScanningBle: Boolean = false,
+    val startupRedirectToScan: Boolean = false,
     val statusMessage: String? = null,
 ) {
     val activeProfile: AnchorProfile
@@ -173,15 +279,50 @@ data class VectorGlowUiState(
             ?: DefaultProfiles.createDefaultProfiles().getValue(AnchorId.COUCH)
 }
 
-class VectorGlowViewModel(application: Application) : AndroidViewModel(application) {
+class VectorGlowViewModel internal constructor(
+    application: Application,
+    private val repository: ProfileRepository,
+    private val controller: LightController,
+    private val orientationFlowProvider: (() -> ForearmAxis) -> Flow<VectorMath.OrientationSample>,
+    private val sensorAvailableFlow: StateFlow<Boolean>,
+    private val bondedDeviceProvider: () -> List<Pair<String, String>>,
+    private val hasBleConnectPermissionProvider: () -> Boolean,
+    networkBinder: WifiNetworkBinder,
+    private val registerReceiverOnInit: Boolean,
+    private val calibrationStepMs: Long = 40L,
+    private val startupAutoConnectGraceMs: Long = 7_000L,
+    private val bleScanStarter: (
+        onDiscovered: (name: String, macAddress: String, bonded: Boolean, rssi: Int) -> Unit,
+    ) -> (() -> Unit)? = { onDiscovered ->
+        BleLightController.startHueScanForBonding(application, onDiscovered)
+    },
+) : AndroidViewModel(application) {
 
-    private val repository = ProfileRepository(application)
+    private constructor(
+        application: Application,
+        orientationTracker: OrientationTracker,
+    ) : this(
+        application = application,
+        repository = ProfileRepository(application),
+        controller = BleLightController(application),
+        orientationFlowProvider = { axisProvider -> orientationTracker.observeOrientations(axisProvider) },
+        sensorAvailableFlow = orientationTracker.isAvailable,
+        bondedDeviceProvider = { BleLightController.getBondedHueDevices(application) },
+        hasBleConnectPermissionProvider = { BleLightController.hasConnectPermission(application) },
+        networkBinder = AndroidWifiNetworkBinder(application),
+        registerReceiverOnInit = true,
+    )
+
+    constructor(application: Application) : this(
+        application = application,
+        orientationTracker = OrientationTracker(application),
+    )
+
     private val moodGenerator: MoodGenerator = MoodGeneratorRepository()
-    private val orientationTracker = OrientationTracker(application)
     private val haptics = HapticController(application)
     private val gestureMachine = GestureStateMachine(GestureConfig(idleTimeoutMs = 20_000L))
     private val lanMoodClient = LanMoodClient(
-        networkBinder = AndroidWifiNetworkBinder(application),
+        networkBinder = networkBinder,
         baseUrlProvider = {
             _uiState.value.settings.backendBaseUrlOverride?.takeIf { it.isNotBlank() }
                 ?: BuildConfig.BACKEND_BASE_URL
@@ -189,26 +330,33 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         apiKeyProvider = { BuildConfig.BACKEND_API_KEY },
     )
 
-    private var controller: LightController = SimulatedLightController()
     private var controllerStatesJob: Job? = null
     private var controllerConnectionsJob: Job? = null
     private var sensorJob: Job? = null
     private var idleWatchdogJob: Job? = null
-    private var animationJob: Job? = null
     private var calibrationJob: Job? = null
     private var blackoutPulseJob: Job? = null
+    private var startupAutoConnectJob: Job? = null
     private var stopScanHandle: (() -> Unit)? = null
 
     private val intendedStates = mutableMapOf<String, LightState>()
-    private var activePulseTargetId: String? = null
+    private var activePulseZone: RoomZone? = null
+    private var activePulseTargetIds: List<String> = emptyList()
     @Volatile
     private var isInBlackoutWindow: Boolean = false
+    private var activeDimmingZone: RoomZone? = null
+    private var activeDimmingBrightness: Float? = null
+    private var lastZoneDimWriteMs: Long = 0L
+    private var hasInitializedCalibrationZone: Boolean = false
 
     private val calibrationSamples = mutableListOf<Vec3>()
     private var lastIdleExitCallback: (() -> Unit)? = null
     private var lastPaletteStopIndex: Int = 0
     private var pendingBondMac: String? = null
     private var hasSyncedSavedMoodOnStartup: Boolean = false
+    private var initialStartupPage: Int = PAGE_PALETTE
+    private var hasUserSwipedAwayFromStartupPalette: Boolean = false
+    private var startupRoutingResolved: Boolean = false
 
     private val moodCoordinator = MoodBrowserCoordinator(
         scope = viewModelScope,
@@ -217,11 +365,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         moodGenerator = moodGenerator,
         profileProvider = { _uiState.value.activeProfile },
         controllerProvider = { controller },
-        onBeforeAnimationStart = {
-            if (_uiState.value.isAnimating) {
-                stopAnimation()
-            }
-        },
+        onBeforeAnimationStart = {},
         onTouchGesture = { ts -> gestureMachine.touch(ts) },
         onApplyMappedScene = { mapped, palette, sceneId, statusLabel, isFromGeneration ->
             val now = System.currentTimeMillis()
@@ -340,8 +484,12 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         observeBrightnessRamp()
         bindController(controller)
         recomputeFieldProjection()
-        registerBondReceiver()
-        refreshBondedDevices()
+        if (registerReceiverOnInit) {
+            registerBondReceiver()
+        }
+        initialStartupPage = determineStartupPage()
+        _uiState.update { it.copy(activePage = initialStartupPage) }
+        refreshBondedDevices(monitorStartupRouting = true)
     }
 
     private fun observeBrightnessRamp() {
@@ -458,8 +606,18 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                         shouldResetEmptyState || shouldRestoreSavedMood -> 0f
                         else -> state.paletteOffset
                     }
-                    state.copy(
+                    val selectedCalZone = if (!hasInitializedCalibrationZone) {
+                        hasInitializedCalibrationZone = true
+                        val nonEmpty = ZoneTargeting.nonEmptyZones(profile)
+                        nonEmpty.firstOrNull { profile.zoneVectors[it] == null || profile.zoneVectors[it] == Vec3.ZERO }
+                            ?: nonEmpty.firstOrNull()
+                            ?: state.selectedCalibrationZone
+                    } else {
+                        ZoneAimUiMath.resolveCalibrationZoneSelection(profile, state.selectedCalibrationZone)
+                    }
+                    val nextWithSettings = state.copy(
                         settings = couchSettings,
+                        hasLoadedPersistedSettings = true,
                         activePalette = nextPalette,
                         paletteOffset = nextOffset,
                         activeMoodId = nextActiveMoodId,
@@ -467,6 +625,15 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                         moodGenerationMessage = if (shouldResetEmptyState) null else state.moodGenerationMessage,
                         selectedPaletteTargetId = validPaletteTarget,
                         selectedCalibrationTargetId = validCalTarget,
+                        selectedCalibrationZone = selectedCalZone,
+                    )
+                    nextWithSettings.copy(
+                        aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                            profile = profile,
+                            gesture = nextWithSettings.gesture,
+                            lightStates = nextWithSettings.lightStates,
+                            intendedLightStates = nextWithSettings.intendedLightStates,
+                        ),
                     )
                 }
                 if (restoredIdToSync != null || settings.savedScenes.isEmpty()) {
@@ -481,7 +648,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         viewModelScope.launch {
-            orientationTracker.isAvailable.collectLatest { available ->
+            sensorAvailableFlow.collectLatest { available ->
                 _uiState.update { it.copy(sensorAvailable = available) }
             }
         }
@@ -492,15 +659,23 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         controllerConnectionsJob?.cancel()
         controllerStatesJob = viewModelScope.launch {
             target.states.collectLatest { states ->
+                val pulsingIds = activePulseTargetIds.toSet()
                 for ((id, st) in states) {
-                    if (id != activePulseTargetId || id !in intendedStates) {
+                    if (id !in pulsingIds || id !in intendedStates) {
                         intendedStates[id] = st
                     }
                 }
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val intendedSnapshot = intendedStates.toMap()
+                    state.copy(
                         lightStates = states,
-                        intendedLightStates = intendedStates.toMap(),
+                        intendedLightStates = intendedSnapshot,
+                        aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                            profile = state.activeProfile,
+                            gesture = state.gesture,
+                            lightStates = states,
+                            intendedLightStates = intendedSnapshot,
+                        ),
                     )
                 }
             }
@@ -514,45 +689,48 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun recordIntendedState(targetId: String, state: LightState) {
         intendedStates[targetId] = state
-        _uiState.update { it.copy(intendedLightStates = intendedStates.toMap()) }
+        _uiState.update { cur ->
+            val intendedSnapshot = intendedStates.toMap()
+            cur.copy(
+                intendedLightStates = intendedSnapshot,
+                aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                    profile = cur.activeProfile,
+                    gesture = cur.gesture,
+                    lightStates = cur.lightStates,
+                    intendedLightStates = intendedSnapshot,
+                ),
+            )
+        }
     }
 
     private fun effectiveLightStates(): Map<String, LightState> =
         _uiState.value.lightStates + intendedStates
 
-    fun setTransportMode(useBle: Boolean) {
-        if (_uiState.value.useBleHardware == useBle) return
-        viewModelScope.launch {
-            val previous = controller
-            if (previous is BleLightController) {
-                previous.closeImmediately()
-            } else {
-                previous.disconnectAll()
-            }
-            val ids = _uiState.value.activeProfile.targets.map { it.id }
-            controller = if (useBle) {
-                BleLightController(getApplication(), initialIds = ids)
-            } else {
-                SimulatedLightController(initialIds = ids)
-            }
-            bindController(controller)
-            _uiState.update {
-                it.copy(
-                    useBleHardware = useBle,
-                    statusMessage = if (useBle) "BLE GATT active" else "Demo simulator active",
-                )
-            }
-        }
+    fun hasBondedBulbs(): Boolean = bondedDeviceProvider().isNotEmpty()
+
+    fun determineStartupPage(): Int =
+        if (hasBleConnectPermissionProvider() && hasBondedBulbs()) PAGE_PALETTE else PAGE_BLE_SCAN
+
+    fun consumeStartupRedirectToScan() {
+        _uiState.update { it.copy(startupRedirectToScan = false) }
     }
 
     fun onPageChanged(page: Int) {
         brightnessRampController.cancelIfActive()
         val now = System.currentTimeMillis()
         val prevPage = _uiState.value.activePage
+        if (!startupRoutingResolved && page != PAGE_PALETTE &&
+            (prevPage == PAGE_PALETTE || page != initialStartupPage)
+        ) {
+            hasUserSwipedAwayFromStartupPalette = true
+        }
         if (prevPage == PAGE_MOOD_BROWSER && page != PAGE_MOOD_BROWSER) {
             moodCoordinator.onLeftBrowserPage()
         }
         val isAimPage = (page == PAGE_AIMING)
+        if (!isAimPage) {
+            commitPendingZoneDimIfAny(nowMs = now)
+        }
         val snap = if (isAimPage) {
             gestureMachine.wake(now)
             val nextState = _uiState.value.copy(activePage = page)
@@ -569,12 +747,18 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             val updated = state.copy(
                 activePage = page,
                 gesture = snap,
+                aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                    profile = state.activeProfile,
+                    gesture = snap,
+                    lightStates = state.lightStates,
+                    intendedLightStates = state.intendedLightStates,
+                ),
                 reticleCoordinate = if (isAimPage) state.reticleCoordinate else BulbCoordinate(0.5f, 0.5f),
             )
             updated.copy(keepScreenOn = computeKeepScreenOn(updated, now))
         }
         syncBlackoutPulse(
-            lockedTargetId = snap.lockedTargetId,
+            lockedZone = snap.lockedZone,
             activePage = page,
             sensorActive = _uiState.value.sensorActive,
         )
@@ -586,8 +770,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     private fun computeKeepScreenOn(state: VectorGlowUiState, nowMs: Long): Boolean {
         val recentWristMotion = (nowMs - gestureMachine.lastActivityMs()) < KEEP_SCREEN_ON_STILLNESS_MS
         return state.activePage == PAGE_CALIBRATION ||
-            state.activePage == PAGE_ANIMATION ||
-            state.isAnimating ||
+            state.activePage == PAGE_BLE_SCAN ||
             state.isScanningBle ||
             state.isCalibrating ||
             pendingBondMac != null ||
@@ -602,8 +785,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun shouldSuppressIdleExit(state: VectorGlowUiState = _uiState.value): Boolean =
-        state.isAnimating ||
-            state.activePage != PAGE_AIMING ||
+        state.activePage != PAGE_AIMING ||
             state.isScanningBle ||
             state.isCalibrating ||
             pendingBondMac != null ||
@@ -619,14 +801,13 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         val now = System.currentTimeMillis()
         gestureMachine.wake(now)
         _uiState.update { it.copy(keepScreenOn = computeKeepScreenOn(it, now)) }
+        refreshBondedDevices()
         // Always check DataStore outbox directly so cold-start flush runs even before settingsFlow emits.
         moodCoordinator.launchFlushPending()
         if (sensorJob?.isActive != true) {
             sensorJob = viewModelScope.launch {
                 _uiState.update { it.copy(sensorActive = true) }
-                orientationTracker.observeOrientations(
-                    axisProvider = { _uiState.value.settings.forearmAxis },
-                ).collect { sample ->
+                orientationFlowProvider { _uiState.value.settings.forearmAxis }.collect { sample ->
                     handleLiveVector(
                         vec = sample.forearmVector,
                         nowMs = System.currentTimeMillis(),
@@ -644,15 +825,23 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                     val snap = gestureMachine.onTick(
                         nowMs = tickNow,
                         isAnimationActive = suppressIdle,
-                        canResumeAiming = (_uiState.value.activePage == 0),
+                        canResumeAiming = (_uiState.value.activePage == PAGE_AIMING),
                     )
                     emitHapticCues(snap.hapticCues)
                     _uiState.update { state ->
-                        val next = state.copy(gesture = snap)
+                        val next = state.copy(
+                            gesture = snap,
+                            aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                                profile = state.activeProfile,
+                                gesture = snap,
+                                lightStates = state.lightStates,
+                                intendedLightStates = state.intendedLightStates,
+                            ),
+                        )
                         next.copy(keepScreenOn = computeKeepScreenOn(next, tickNow))
                     }
                     syncBlackoutPulse(
-                        lockedTargetId = snap.lockedTargetId,
+                        lockedZone = snap.lockedZone,
                         activePage = _uiState.value.activePage,
                         sensorActive = _uiState.value.sensorActive,
                     )
@@ -673,32 +862,40 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         sensorJob = null
         idleWatchdogJob?.cancel()
         idleWatchdogJob = null
-        val prevPulseId = activePulseTargetId
+        commitPendingZoneDimIfAny(nowMs = System.currentTimeMillis())
+        val prevPulseIds = activePulseTargetIds
         blackoutPulseJob?.cancel()
         blackoutPulseJob = null
-        activePulseTargetId = null
+        activePulseZone = null
+        activePulseTargetIds = emptyList()
         isInBlackoutWindow = false
         stopBleScan()
         _uiState.update { it.copy(sensorActive = false, isBlackoutDipActive = false) }
         viewModelScope.launch {
-            if (prevPulseId != null) {
-                restoreIntendedState(prevPulseId)
+            for (prevId in prevPulseIds) {
+                restoreIntendedState(prevId)
             }
             controller.disconnectAll()
         }
     }
 
-    private fun handleLiveVector(vec: Vec3, nowMs: Long, watchFaceUpZ: Float = 1.0f) {
+    internal fun handleLiveVector(vec: Vec3, nowMs: Long, watchFaceUpZ: Float = 1.0f) {
         val state = _uiState.value
-        val isAimPage = (state.activePage == 0)
-        val targets = state.activeProfile.targets
+        val isAimPage = (state.activePage == PAGE_AIMING)
         if (state.isCalibrating) {
             calibrationSamples.add(vec.normalized())
         }
+        if (!state.hasLoadedPersistedSettings) {
+            _uiState.update { it.copy(liveVector = vec) }
+            return
+        }
+        val profile = state.activeProfile
+        val zoneTargets = ZoneTargeting.buildZoneAimTargets(profile)
+        val zoneStates = ZoneTargeting.aggregateZoneLightStates(profile, effectiveLightStates())
         val snapshot = gestureMachine.onSensorSample(
             liveVectorRaw = vec,
-            targets = targets,
-            lightStates = effectiveLightStates(),
+            targets = zoneTargets,
+            lightStates = zoneStates,
             activeAnchor = AnchorId.COUCH,
             nowMs = nowMs,
             isAnimationActive = shouldSuppressIdleExit(state),
@@ -709,85 +906,150 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         emitHapticCues(snapshot.hapticCues)
 
         val reticle = if (isAimPage) {
-            SpatialFieldProjector.projectLiveReticle(vec, targets)
+            SpatialFieldProjector.projectLiveReticle(vec, profile.targets)
         } else {
             BulbCoordinate(0.5f, 0.5f)
         }
-        _uiState.update {
-            val updated = it.copy(
+        val lockedZone = snapshot.lockedZone
+        val firstZoneBulbId = lockedZone?.let { z ->
+            ZoneTargeting.bulbsInZone(profile, z).firstOrNull()?.id
+        }
+        _uiState.update { cur ->
+            val updated = cur.copy(
                 liveVector = vec,
                 reticleCoordinate = reticle,
                 gesture = snapshot,
-                selectedPaletteTargetId = snapshot.lockedTargetId ?: it.selectedPaletteTargetId,
+                aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                    profile = cur.activeProfile,
+                    gesture = snapshot,
+                    lightStates = cur.lightStates,
+                    intendedLightStates = cur.intendedLightStates,
+                ),
+                selectedPaletteTargetId = firstZoneBulbId ?: cur.selectedPaletteTargetId,
             )
             updated.copy(keepScreenOn = computeKeepScreenOn(updated, nowMs))
         }
 
+        val leftDimmingSession = HapticCue.DimConfirmed in snapshot.hapticCues ||
+            HapticCue.DimReleased in snapshot.hapticCues ||
+            (activeDimmingZone != null && snapshot.mode != GestureMode.DIMMING)
+
+        if (leftDimmingSession) {
+            syncBlackoutPulse(
+                lockedZone = null,
+                activePage = state.activePage,
+                sensorActive = state.sensorActive,
+            )
+            commitPendingZoneDimIfAny(nowMs = nowMs)
+        }
+
         syncBlackoutPulse(
-            lockedTargetId = snapshot.lockedTargetId,
+            lockedZone = lockedZone,
             activePage = state.activePage,
             sensorActive = state.sensorActive,
         )
 
-        if (isAimPage && snapshot.mode == GestureMode.DIMMING) {
-            val targetId = snapshot.lockedTargetId ?: return
+        if (isAimPage && snapshot.mode == GestureMode.DIMMING && lockedZone != null) {
             val targetBrightness = snapshot.targetBrightness ?: return
-            pushPitchDimUpdate(targetId, targetBrightness)
+            activeDimmingZone = lockedZone
+            activeDimmingBrightness = targetBrightness
+            pushZonePitchDimUpdate(
+                zone = lockedZone,
+                brightness = targetBrightness,
+                nowMs = nowMs,
+                forceCommit = false,
+            )
         }
     }
 
     private fun syncBlackoutPulse(
-        lockedTargetId: String?,
+        lockedZone: RoomZone?,
         activePage: Int,
         sensorActive: Boolean,
     ) {
-        val desiredId = if (activePage == 0 && sensorActive) lockedTargetId else null
-        if (desiredId == activePulseTargetId) return
+        val desiredZone = if (activePage == PAGE_AIMING && sensorActive) lockedZone else null
+        val desiredIds = desiredZone?.let { z ->
+            ZoneTargeting.bulbsInZone(_uiState.value.activeProfile, z).map { it.id }
+        }.orEmpty()
+        if (desiredZone == activePulseZone && desiredIds == activePulseTargetIds) return
 
-        val previousId = activePulseTargetId
+        val previousIds = activePulseTargetIds
         blackoutPulseJob?.cancel()
         blackoutPulseJob = null
-        activePulseTargetId = desiredId
+        activePulseZone = desiredZone
+        activePulseTargetIds = desiredIds
         isInBlackoutWindow = false
         _uiState.update { it.copy(isBlackoutDipActive = false) }
 
-        if (previousId != null) {
+        if (previousIds.isNotEmpty()) {
             viewModelScope.launch {
-                restoreIntendedState(previousId)
+                for (prevId in previousIds) {
+                    restoreIntendedState(prevId)
+                }
             }
         }
 
-        if (desiredId != null) {
-            if (desiredId !in intendedStates) {
-                intendedStates[desiredId] = _uiState.value.lightStates[desiredId]
-                    ?: LightState(isOn = true, brightness = 0.5f)
-                _uiState.update { it.copy(intendedLightStates = intendedStates.toMap()) }
+        if (desiredZone != null && desiredIds.isNotEmpty()) {
+            var updatedIntended = false
+            for (id in desiredIds) {
+                if (id !in intendedStates) {
+                    intendedStates[id] = _uiState.value.lightStates[id]
+                        ?: LightState(isOn = true, brightness = 0.5f)
+                    updatedIntended = true
+                }
+            }
+            if (updatedIntended) {
+                _uiState.update { cur ->
+                    val snapIntended = intendedStates.toMap()
+                    cur.copy(
+                        intendedLightStates = snapIntended,
+                        aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                            profile = cur.activeProfile,
+                            gesture = cur.gesture,
+                            lightStates = cur.lightStates,
+                            intendedLightStates = snapIntended,
+                        ),
+                    )
+                }
             }
             blackoutPulseJob = viewModelScope.launch {
-                runBlackoutPulseLoop(desiredId)
+                runBlackoutPulseLoop(desiredZone, desiredIds)
             }
         }
     }
 
-    private suspend fun runBlackoutPulseLoop(targetId: String) {
-        while (currentCoroutineContext().isActive && activePulseTargetId == targetId) {
-            val intended = intendedStates[targetId] ?: LightState(isOn = true, brightness = 0.5f)
-            if (intended.isOn && intended.brightness > 0.005f) {
+    private suspend fun runBlackoutPulseLoop(
+        zone: RoomZone,
+        targetIds: List<String>,
+    ) {
+        while (currentCoroutineContext().isActive && activePulseZone == zone && targetIds.isNotEmpty()) {
+            val anyLit = targetIds.any { id ->
+                val intended = intendedStates[id] ?: LightState(isOn = true, brightness = 0.5f)
+                intended.isOn && intended.brightness > 0.005f
+            }
+            if (anyLit) {
                 isInBlackoutWindow = true
                 _uiState.update { it.copy(isBlackoutDipActive = true) }
-                controller.setPower(targetId, false)
+                for (id in targetIds) {
+                    val intended = intendedStates[id] ?: LightState(isOn = true, brightness = 0.5f)
+                    if (intended.isOn && intended.brightness > 0.005f) {
+                        controller.setPower(id, false)
+                    }
+                }
             } else {
                 isInBlackoutWindow = false
                 _uiState.update { it.copy(isBlackoutDipActive = false) }
             }
             delay(BLACKOUT_PULSE_OFF_MS)
-            if (activePulseTargetId != targetId) break
+            if (activePulseZone != zone) break
 
             isInBlackoutWindow = false
             _uiState.update { it.copy(isBlackoutDipActive = false) }
-            val latest = intendedStates[targetId] ?: intended
-            if (latest.isOn && latest.brightness > 0.005f) {
-                controller.setState(targetId, latest)
+            for (id in targetIds) {
+                val latest = intendedStates[id] ?: continue
+                if (latest.isOn && latest.brightness > 0.005f) {
+                    controller.setState(id, latest)
+                }
             }
             delay(BLACKOUT_PULSE_LIT_MS)
         }
@@ -802,26 +1064,60 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun pushPitchDimUpdate(
-        targetId: String,
+    private fun commitPendingZoneDimIfAny(nowMs: Long) {
+        val zone = activeDimmingZone ?: return
+        val brightness = activeDimmingBrightness ?: return
+        activeDimmingZone = null
+        activeDimmingBrightness = null
+        isInBlackoutWindow = false
+        pushZonePitchDimUpdate(
+            zone = zone,
+            brightness = brightness,
+            nowMs = nowMs,
+            forceCommit = true,
+        )
+    }
+
+    private fun pushZonePitchDimUpdate(
+        zone: RoomZone,
         brightness: Float,
+        nowMs: Long,
+        forceCommit: Boolean,
     ) {
-        val prev = intendedStates[targetId] ?: _uiState.value.lightStates[targetId]
-        val shouldTurnOff = brightness <= 0.005f
-        val nextState = if (shouldTurnOff) {
-            (prev ?: LightState(isOn = false, brightness = 0f)).copy(
-                isOn = false,
-                brightness = 0f,
-            )
-        } else {
-            (prev ?: LightState(isOn = true, brightness = brightness)).copy(
-                isOn = true,
-                brightness = brightness,
+        val zoneBulbs = ZoneTargeting.bulbsInZone(_uiState.value.activeProfile, zone)
+        if (zoneBulbs.isEmpty()) return
+
+        val updates = ArrayList<Pair<String, LightState>>(zoneBulbs.size)
+        for (bulb in zoneBulbs) {
+            val prev = intendedStates[bulb.id]
+                ?: _uiState.value.lightStates[bulb.id]
+                ?: LightState(isOn = true, brightness = brightness)
+            val nextState = BrightnessRampMath.resolveTargetLightState(prev, brightness)
+            intendedStates[bulb.id] = nextState
+            updates += bulb.id to nextState
+        }
+
+        _uiState.update { cur ->
+            val intendedSnapshot = intendedStates.toMap()
+            cur.copy(
+                intendedLightStates = intendedSnapshot,
+                aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                    profile = cur.activeProfile,
+                    gesture = cur.gesture,
+                    lightStates = cur.lightStates,
+                    intendedLightStates = intendedSnapshot,
+                ),
             )
         }
-        recordIntendedState(targetId, nextState)
-        if (!isInBlackoutWindow) {
-            viewModelScope.launch {
+
+        if (isInBlackoutWindow && !forceCommit) return
+        val elapsedSinceWrite = nowMs - lastZoneDimWriteMs
+        if (!forceCommit && elapsedSinceWrite < BrightnessRampMath.BLE_THROTTLE_INTERVAL_MS) {
+            return
+        }
+        lastZoneDimWriteMs = nowMs
+        viewModelScope.launch {
+            for ((targetId, nextState) in updates) {
                 controller.setState(targetId, nextState)
             }
         }
@@ -829,44 +1125,40 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
 
     fun onAimingScreenTap() {
         val state = _uiState.value
-        if (state.activePage != 0) return
+        if (state.activePage != PAGE_AIMING) return
         val nowMs = System.currentTimeMillis()
+        val zoneStates = ZoneTargeting.aggregateZoneLightStates(state.activeProfile, effectiveLightStates())
         val snap = gestureMachine.onTap(
-            lightStates = effectiveLightStates(),
+            lightStates = zoneStates,
             activeAnchor = AnchorId.COUCH,
             nowMs = nowMs,
         )
         emitHapticCues(snap.hapticCues)
+        if (HapticCue.DimReleased in snap.hapticCues) {
+            syncBlackoutPulse(
+                lockedZone = null,
+                activePage = state.activePage,
+                sensorActive = state.sensorActive,
+            )
+            commitPendingZoneDimIfAny(nowMs = nowMs)
+        }
         _uiState.update { cur ->
-            val updated = cur.copy(gesture = snap)
+            val updated = cur.copy(
+                gesture = snap,
+                aimedZone = ZoneAimUiMath.computeAimedZoneState(
+                    profile = cur.activeProfile,
+                    gesture = snap,
+                    lightStates = cur.lightStates,
+                    intendedLightStates = cur.intendedLightStates,
+                ),
+            )
             updated.copy(keepScreenOn = computeKeepScreenOn(updated, nowMs))
         }
         syncBlackoutPulse(
-            lockedTargetId = snap.lockedTargetId,
+            lockedZone = snap.lockedZone,
             activePage = state.activePage,
             sensorActive = state.sensorActive,
         )
-    }
-
-    fun setDemoAimAngle(targetId: String) {
-        if (_uiState.value.activePage != 0) return
-        val target = _uiState.value.activeProfile.targets.find { it.id == targetId } ?: return
-        val nowMs = System.currentTimeMillis()
-        if (gestureMachine.currentMode() == GestureMode.PAUSED) {
-            gestureMachine.releaseLock(nowMs)
-        }
-        handleLiveVector(target.directionVector, nowMs)
-    }
-
-    fun nudgeDemoPitch(deltaBrightness: Float) {
-        // Brightness may only be adjusted while a lamp is actively selected and pulsing blackout.
-        val targetId = _uiState.value.gesture.lockedTargetId ?: return
-        gestureMachine.touch(System.currentTimeMillis())
-        val prev = intendedStates[targetId]
-            ?: _uiState.value.lightStates[targetId]
-            ?: LightState(isOn = true, brightness = 0.35f)
-        val nextB = (prev.brightness + deltaBrightness).coerceIn(0f, 1f)
-        pushPitchDimUpdate(targetId, nextB)
     }
 
     fun toggleLightPower(targetId: String) {
@@ -876,7 +1168,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         val nextState = (prev ?: LightState(isOn = nextOn, brightness = if (nextOn) 0.5f else 0f))
             .copy(isOn = nextOn)
         recordIntendedState(targetId, nextState)
-        if (!isInBlackoutWindow || targetId != activePulseTargetId) {
+        if (!isInBlackoutWindow || targetId !in activePulseTargetIds) {
             viewModelScope.launch {
                 if (nextState.isOn) {
                     controller.setState(targetId, nextState)
@@ -999,112 +1291,13 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // --- Spatial Wrap-Around Animation Controls ---
+    // --- Calibration & BLE Scan / Bonding ---
 
-    fun setAnimationMode(mode: AnimationMode) {
+    fun selectCalibrationZone(zone: RoomZone) {
         gestureMachine.touch(System.currentTimeMillis())
-        _uiState.update { it.copy(animationMode = mode) }
-        if (!_uiState.value.isAnimating) {
-            pushAnimationFrame(_uiState.value.animationPhase)
-        }
+        if (ZoneTargeting.bulbsInZone(_uiState.value.activeProfile, zone).isEmpty()) return
+        _uiState.update { it.copy(selectedCalibrationZone = zone) }
     }
-
-    fun setAutoStopMinutes(minutes: Int) {
-        gestureMachine.touch(System.currentTimeMillis())
-        _uiState.update {
-            it.copy(
-                autoStopMinutes = minutes,
-                remainingAnimationSeconds = minutes * 60,
-            )
-        }
-    }
-
-    fun adjustAnimationRotary(deltaFraction: Float) {
-        val state = _uiState.value
-        if (state.activePage != PAGE_ANIMATION) return
-        gestureMachine.touch(System.currentTimeMillis())
-        if (state.isAnimating) {
-            val nextSpeed = (state.cyclesPerSecond + deltaFraction * 0.4f).coerceIn(0.05f, 1.0f)
-            _uiState.update { it.copy(cyclesPerSecond = nextSpeed) }
-        } else {
-            val nextPhase = VectorMath.wrapUnit(state.animationPhase + deltaFraction)
-            _uiState.update { it.copy(animationPhase = nextPhase) }
-            pushAnimationFrame(nextPhase)
-        }
-    }
-
-    fun toggleAnimationRunning() {
-        gestureMachine.touch(System.currentTimeMillis())
-        if (_uiState.value.isAnimating) {
-            stopAnimation()
-        } else {
-            startAnimation()
-        }
-    }
-
-    fun startAnimation() {
-        animationJob?.cancel()
-        val totalSeconds = _uiState.value.autoStopMinutes * 60
-        _uiState.update {
-            it.copy(
-                isAnimating = true,
-                remainingAnimationSeconds = totalSeconds,
-                statusMessage = "Running ${_uiState.value.animationMode.name}",
-            )
-        }
-        animationJob = viewModelScope.launch {
-            val frameDelayMs = 130L
-            var elapsedMs = 0L
-            while (isActive) {
-                val state = _uiState.value
-                val nextPhase = SpatialAnimationEngine.advancePhase(
-                    currentPhase = state.animationPhase,
-                    deltaMs = frameDelayMs,
-                    cyclesPerSecond = state.cyclesPerSecond,
-                )
-                elapsedMs += frameDelayMs
-                val remainingSec = (totalSeconds - (elapsedMs / 1000L).toInt()).coerceAtLeast(0)
-                _uiState.update {
-                    it.copy(
-                        animationPhase = nextPhase,
-                        remainingAnimationSeconds = remainingSec,
-                    )
-                }
-                pushAnimationFrame(nextPhase)
-                if (remainingSec <= 0) {
-                    stopAnimation()
-                    break
-                }
-                delay(frameDelayMs)
-            }
-        }
-    }
-
-    fun stopAnimation() {
-        animationJob?.cancel()
-        animationJob = null
-        gestureMachine.touch(System.currentTimeMillis())
-        _uiState.update { it.copy(isAnimating = false) }
-    }
-
-    private fun pushAnimationFrame(phase: Float) {
-        val state = _uiState.value
-        val frameStates = SpatialAnimationEngine.evaluateFrame(
-            targets = state.activeProfile.targets,
-            palette = state.activePalette,
-            mode = state.animationMode,
-            phase = phase,
-            brightness = 0.65f,
-        )
-        viewModelScope.launch {
-            for ((id, lightState) in frameStates) {
-                recordIntendedState(id, lightState)
-                controller.setState(id, lightState)
-            }
-        }
-    }
-
-    // --- Calibration & BLE Bonding ---
 
     fun selectCalibrationTarget(targetId: String) {
         gestureMachine.touch(System.currentTimeMillis())
@@ -1112,28 +1305,93 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun onBlePermissionsGranted() {
-        refreshBondedDevices()
-        setTransportMode(true)
+        val bonded = bondedDeviceProvider()
+        if (bonded.isEmpty()) {
+            startupRoutingResolved = true
+            startBleScan()
+        } else {
+            refreshBondedDevices(monitorStartupRouting = !startupRoutingResolved)
+        }
     }
 
-    fun refreshBondedDevices() {
-        val bonded = BleLightController.getBondedHueDevices(getApplication())
-        if (bonded.isEmpty()) return
+    fun refreshBondedDevices(monitorStartupRouting: Boolean = false) {
+        val bonded = bondedDeviceProvider()
+        if (bonded.isEmpty()) {
+            if (monitorStartupRouting) {
+                startupRoutingResolved = true
+            }
+            return
+        }
+        val bondedMacs = bonded.map { it.first.trim().uppercase() }.filter { it.isNotEmpty() }.distinct()
         _uiState.update { state ->
             val byMac = state.discoveredDevices.associateBy { it.macAddress.uppercase() }.toMutableMap()
-            for ((mac, name) in bonded) {
+            for ((macRaw, name) in bonded) {
+                val mac = macRaw.trim().uppercase()
                 val existing = byMac[mac]
                 byMac[mac] = DiscoveredHueDevice(
                     name = existing?.name ?: name,
                     macAddress = mac,
                     bonded = true,
                     bonding = false,
+                    rssi = existing?.rssi,
                 )
             }
             state.copy(discoveredDevices = byMac.values.sortedBy { it.macAddress })
         }
         viewModelScope.launch {
-            repository.ensureTargetsPopulated(bonded.map { it.first })
+            repository.ensureTargetsPopulated(bondedMacs)
+            if (hasBleConnectPermissionProvider()) {
+                controller.connectTargets(bondedMacs)
+                if (monitorStartupRouting && !startupRoutingResolved) {
+                    monitorStartupAutoConnect(bondedMacs)
+                }
+            } else if (monitorStartupRouting) {
+                startupRoutingResolved = true
+            }
+        }
+    }
+
+    private fun monitorStartupAutoConnect(targetMacs: List<String>) {
+        if (targetMacs.isEmpty()) {
+            startupRoutingResolved = true
+            return
+        }
+        val currentConn = controller.connectionStates.value
+        if (targetMacs.any { currentConn[it] == ConnectionStatus.CONNECTED }) {
+            startupRoutingResolved = true
+            startupAutoConnectJob?.cancel()
+            _uiState.update { it.copy(startupRedirectToScan = false) }
+            return
+        }
+        startupAutoConnectJob?.cancel()
+        startupAutoConnectJob = viewModelScope.launch {
+            var sawInProgressAttempt = targetMacs.any { mac ->
+                val st = controller.connectionStates.value[mac]
+                st == ConnectionStatus.CONNECTING || st == ConnectionStatus.RECONNECTING
+            }
+            val connected = withTimeoutOrNull(startupAutoConnectGraceMs) {
+                var established = false
+                controller.connectionStates.first { conn ->
+                    val anyConnected = targetMacs.any { conn[it] == ConnectionStatus.CONNECTED }
+                    if (anyConnected) {
+                        established = true
+                        return@first true
+                    }
+                    val anyConnecting = targetMacs.any {
+                        conn[it] == ConnectionStatus.CONNECTING || conn[it] == ConnectionStatus.RECONNECTING
+                    }
+                    if (anyConnecting) {
+                        sawInProgressAttempt = true
+                    }
+                    sawInProgressAttempt && !anyConnecting
+                }
+                established
+            } ?: false
+
+            startupRoutingResolved = true
+            if (!connected && !hasUserSwipedAwayFromStartupPalette) {
+                _uiState.update { it.copy(startupRedirectToScan = true) }
+            }
         }
     }
 
@@ -1236,28 +1494,49 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
 
     fun pulseBulb(targetId: String) {
         gestureMachine.touch(System.currentTimeMillis())
+        val normalized = targetId.trim().uppercase()
+        val idx = _uiState.value.activeProfile.targets.indexOfFirst {
+            it.id.trim().uppercase() == normalized
+        }.takeIf { it >= 0 } ?: _uiState.value.discoveredDevices.indexOfFirst {
+            it.macAddress.trim().uppercase() == normalized
+        }
         viewModelScope.launch {
             controller.pulseIdentify(targetId)
         }
-        _uiState.update { it.copy(statusMessage = "Pulsed ${targetId.takeLast(5)}") }
+        val label = if (idx >= 0) "Light ${idx + 1}" else "Light"
+        _uiState.update { it.copy(statusMessage = "Pulsed $label") }
     }
 
-    fun pulseSelectedCalibrationBulb() {
-        pulseBulb(_uiState.value.selectedCalibrationTargetId)
+    fun pulseSelectedCalibrationZone() {
+        val state = _uiState.value
+        val zone = state.selectedCalibrationZone
+        val zoneBulbs = ZoneTargeting.bulbsInZone(state.activeProfile, zone)
+        if (zoneBulbs.isEmpty()) return
+        gestureMachine.touch(System.currentTimeMillis())
+        viewModelScope.launch {
+            coroutineScope {
+                zoneBulbs.map { bulb ->
+                    async { controller.pulseIdentify(bulb.id) }
+                }.awaitAll()
+            }
+        }
+        _uiState.update { it.copy(statusMessage = "Pulsed ${zone.displayLabel}") }
     }
 
     fun startTwoSecondCalibration() {
         if (_uiState.value.isCalibrating) return
+        val state = _uiState.value
+        val zone = state.selectedCalibrationZone
+        if (ZoneTargeting.bulbsInZone(state.activeProfile, zone).isEmpty()) return
         gestureMachine.touch(System.currentTimeMillis())
         calibrationSamples.clear()
-        val targetId = _uiState.value.selectedCalibrationTargetId
 
         calibrationJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(isCalibrating = true, calibrationProgress = 0f, calibrationSampleCount = 0)
             }
             val totalSteps = 50
-            val stepMs = 40L
+            val stepMs = calibrationStepMs
             for (i in 1..totalSteps) {
                 delay(stepMs)
                 if (!_uiState.value.sensorAvailable || calibrationSamples.size < i) {
@@ -1272,15 +1551,27 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
             }
             val averaged = VectorMath.averageNormalizedVectors(calibrationSamples)
             if (averaged != Vec3.ZERO) {
-                repository.saveCalibratedVector(targetId, averaged)
+                repository.saveCalibratedZoneVector(zone, averaged)
             }
-            _uiState.update {
-                it.copy(
+            _uiState.update { cur ->
+                val curProfile = cur.activeProfile
+                val updatedProfile = if (averaged != Vec3.ZERO) {
+                    curProfile.copy(zoneVectors = curProfile.zoneVectors + (zone to averaged))
+                } else {
+                    curProfile
+                }
+                val nextZone = ZoneAimUiMath.nextUncalibratedNonEmptyZone(
+                    profile = updatedProfile,
+                    justCalibrated = zone,
+                )
+                cur.copy(
                     isCalibrating = false,
                     calibrationProgress = 1f,
-                    statusMessage = "Calibrated ${calibrationSamples.size} samples",
+                    selectedCalibrationZone = nextZone,
+                    statusMessage = "Calibrated ${zone.displayLabel}",
                 )
             }
+            recomputeFieldProjection()
             haptics.doubleTapLock()
         }
     }
@@ -1288,17 +1579,24 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     fun startBleScan() {
         gestureMachine.touch(System.currentTimeMillis())
         if (_uiState.value.isScanningBle) return
-        stopScanHandle = BleLightController.startHueScanForBonding(getApplication()) { name, mac, bonded ->
+        stopScanHandle = bleScanStarter { name, mac, bonded, rssi ->
             _uiState.update { state ->
-                val existing = state.discoveredDevices.find { it.macAddress == mac }
+                val normalizedMac = mac.trim().uppercase()
+                val existing = state.discoveredDevices.find {
+                    it.macAddress.equals(normalizedMac, ignoreCase = true)
+                }
                 val entry = DiscoveredHueDevice(
                     name = name,
-                    macAddress = mac,
+                    macAddress = normalizedMac,
                     bonded = bonded,
                     bonding = existing?.bonding ?: false,
+                    rssi = rssi,
                 )
-                val updated = (state.discoveredDevices.filterNot { it.macAddress == mac } + entry)
-                    .sortedBy { it.macAddress }
+                val updated = (
+                    state.discoveredDevices.filterNot {
+                        it.macAddress.equals(normalizedMac, ignoreCase = true)
+                    } + entry
+                ).sortedBy { it.macAddress }
                 state.copy(discoveredDevices = updated)
             }
         }
@@ -1319,29 +1617,57 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(isScanningBle = false) }
     }
 
-    fun bondBleDevice(macAddress: String) {
+    fun connectBleDevice(macAddress: String) {
+        val normalizedMac = macAddress.trim().uppercase()
         gestureMachine.touch(System.currentTimeMillis())
         stopBleScan()
-        pendingBondMac = macAddress
-        when (BleLightController.requestBond(getApplication(), macAddress)) {
+        viewModelScope.launch {
+            repository.ensureTargetsPopulated(listOf(normalizedMac))
+            if (hasBleConnectPermissionProvider()) {
+                controller.connectTargets(listOf(normalizedMac))
+            }
+        }
+        _uiState.update { it.copy(statusMessage = "Connecting...") }
+    }
+
+    fun bondBleDevice(macAddress: String) {
+        val normalizedMac = macAddress.trim().uppercase()
+        gestureMachine.touch(System.currentTimeMillis())
+        stopBleScan()
+        pendingBondMac = normalizedMac
+        when (BleLightController.requestBond(getApplication(), normalizedMac)) {
             BondRequestResult.ALREADY_BONDED -> {
                 pendingBondMac = null
                 _uiState.update { state ->
                     state.copy(
                         discoveredDevices = state.discoveredDevices.map {
-                            if (it.macAddress == macAddress) it.copy(bonded = true, bonding = false) else it
+                            if (it.macAddress.equals(normalizedMac, ignoreCase = true)) {
+                                it.copy(bonded = true, bonding = false)
+                            } else {
+                                it
+                            }
                         },
                         statusMessage = "BONDED",
                     )
+                }
+                viewModelScope.launch {
+                    repository.ensureTargetsPopulated(listOf(normalizedMac))
+                    if (hasBleConnectPermissionProvider()) {
+                        controller.connectTargets(listOf(normalizedMac))
+                    }
                 }
             }
             BondRequestResult.BONDING_STARTED -> {
                 _uiState.update { state ->
                     state.copy(
                         discoveredDevices = state.discoveredDevices.map {
-                            if (it.macAddress == macAddress) it.copy(bonded = false, bonding = true) else it
+                            if (it.macAddress.equals(normalizedMac, ignoreCase = true)) {
+                                it.copy(bonded = false, bonding = true)
+                            } else {
+                                it
+                            }
                         },
-                        statusMessage = "Bonding ${macAddress.takeLast(5)}...",
+                        statusMessage = "Bonding light...",
                     )
                 }
             }
@@ -1350,7 +1676,11 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { state ->
                     state.copy(
                         discoveredDevices = state.discoveredDevices.map {
-                            if (it.macAddress == macAddress) it.copy(bonded = false, bonding = false) else it
+                            if (it.macAddress.equals(normalizedMac, ignoreCase = true)) {
+                                it.copy(bonded = false, bonding = false)
+                            } else {
+                                it
+                            }
                         },
                         statusMessage = "BOND FAILED",
                     )
@@ -1365,21 +1695,28 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         bondState: Int,
         prevBondState: Int,
     ) {
+        val normalizedMac = macAddress.trim().uppercase()
         when (bondState) {
             BluetoothDevice.BOND_BONDED -> {
-                if (pendingBondMac == macAddress) {
+                if (pendingBondMac == normalizedMac) {
                     pendingBondMac = null
                 }
                 _uiState.update { state ->
-                    val existing = state.discoveredDevices.find { it.macAddress == macAddress }
+                    val existing = state.discoveredDevices.find {
+                        it.macAddress.equals(normalizedMac, ignoreCase = true)
+                    }
                     val updated = if (existing != null) {
                         state.discoveredDevices.map {
-                            if (it.macAddress == macAddress) it.copy(bonded = true, bonding = false) else it
+                            if (it.macAddress.equals(normalizedMac, ignoreCase = true)) {
+                                it.copy(bonded = true, bonding = false)
+                            } else {
+                                it
+                            }
                         }
                     } else {
                         (state.discoveredDevices + DiscoveredHueDevice(
                             name = deviceName,
-                            macAddress = macAddress,
+                            macAddress = normalizedMac,
                             bonded = true,
                             bonding = false,
                         )).sortedBy { it.macAddress }
@@ -1390,29 +1727,40 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
                 viewModelScope.launch {
-                    repository.ensureTargetsPopulated(listOf(macAddress))
+                    repository.ensureTargetsPopulated(listOf(normalizedMac))
+                    if (hasBleConnectPermissionProvider()) {
+                        controller.connectTargets(listOf(normalizedMac))
+                    }
                 }
             }
             BluetoothDevice.BOND_BONDING -> {
                 _uiState.update { state ->
                     val updated = state.discoveredDevices.map {
-                        if (it.macAddress == macAddress) it.copy(bonded = false, bonding = true) else it
+                        if (it.macAddress.equals(normalizedMac, ignoreCase = true)) {
+                            it.copy(bonded = false, bonding = true)
+                        } else {
+                            it
+                        }
                     }
                     state.copy(
                         discoveredDevices = updated,
-                        statusMessage = "Bonding ${macAddress.takeLast(5)}...",
+                        statusMessage = "Bonding light...",
                     )
                 }
             }
             BluetoothDevice.BOND_NONE -> {
                 val failedAttempt = prevBondState == BluetoothDevice.BOND_BONDING ||
-                    pendingBondMac == macAddress
-                if (pendingBondMac == macAddress) {
+                    pendingBondMac == normalizedMac
+                if (pendingBondMac == normalizedMac) {
                     pendingBondMac = null
                 }
                 _uiState.update { state ->
                     val updated = state.discoveredDevices.map {
-                        if (it.macAddress == macAddress) it.copy(bonded = false, bonding = false) else it
+                        if (it.macAddress.equals(normalizedMac, ignoreCase = true)) {
+                            it.copy(bonded = false, bonding = false)
+                        } else {
+                            it
+                        }
                     }
                     state.copy(
                         discoveredDevices = updated,
@@ -1445,7 +1793,7 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
     override fun onCleared() {
         super.onCleared()
         runCatching { getApplication<Application>().unregisterReceiver(bondStateReceiver) }
-        animationJob?.cancel()
+        startupAutoConnectJob?.cancel()
         calibrationJob?.cancel()
         blackoutPulseJob?.cancel()
         moodCoordinator.dispose()
@@ -1459,7 +1807,8 @@ class VectorGlowViewModel(application: Application) : AndroidViewModel(applicati
         const val PAGE_MOOD_BROWSER = 2
         const val PAGE_BULB_MAPPER = 3
         const val PAGE_CALIBRATION = 4
-        const val PAGE_ANIMATION = 5
+        const val PAGE_BLE_SCAN = 5
+        const val PAGE_COUNT = 6
 
         private const val BLACKOUT_PULSE_OFF_MS = 280L
         private const val BLACKOUT_PULSE_LIT_MS = 650L

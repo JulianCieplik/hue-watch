@@ -13,9 +13,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * In-memory [LightController] for standalone demo/UI preview without active BLE hardware.
+ * Test-only in-memory [LightController] fake for JVM unit tests under `wear/src/test`.
  */
-class SimulatedLightController(
+class FakeLightController(
     initialIds: List<String> = DefaultProfiles.defaultLightIds,
 ) : LightController {
 
@@ -33,15 +33,27 @@ class SimulatedLightController(
     override val states: StateFlow<Map<String, LightState>> = _states.asStateFlow()
 
     private val _connectionStates = MutableStateFlow(
-        initialIds.associateWith { ConnectionStatus.SIMULATED },
+        initialIds.associateWith { ConnectionStatus.DISCONNECTED },
     )
     override val connectionStates: StateFlow<Map<String, ConnectionStatus>> =
         _connectionStates.asStateFlow()
 
+    val connectedTargetRequests = mutableListOf<List<String>>()
+
+    override fun connectTargets(targetIds: List<String>) {
+        val normalized = targetIds.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.distinct()
+        connectedTargetRequests += normalized
+        _connectionStates.update { cur ->
+            val next = cur.toMutableMap()
+            normalized.forEach { mac -> next[mac] = ConnectionStatus.CONNECTED }
+            next
+        }
+    }
+
     override suspend fun setState(targetId: String, state: LightState) {
         val clean = state.clamped()
         _states.update { it + (targetId to clean) }
-        _connectionStates.update { it + (targetId to ConnectionStatus.SIMULATED) }
+        _connectionStates.update { it + (targetId to ConnectionStatus.CONNECTED) }
     }
 
     override suspend fun setPower(targetId: String, on: Boolean) {
@@ -52,7 +64,10 @@ class SimulatedLightController(
     override suspend fun setBrightness(targetId: String, brightness: Float) {
         val clamped = brightness.coerceIn(0f, 1f)
         val shouldTurnOn = clamped >= BrightnessRampMath.POWER_ON_THRESHOLD
-        val prev = _states.value[targetId] ?: LightState(isOn = shouldTurnOn, brightness = if (shouldTurnOn) clamped else 0f)
+        val prev = _states.value[targetId] ?: LightState(
+            isOn = shouldTurnOn,
+            brightness = if (shouldTurnOn) clamped else 0f,
+        )
         setState(
             targetId,
             prev.copy(
@@ -112,5 +127,7 @@ class SimulatedLightController(
         setState(targetId, previous)
     }
 
-    override suspend fun disconnectAll() = Unit
+    override suspend fun disconnectAll() {
+        _connectionStates.update { cur -> cur.mapValues { ConnectionStatus.DISCONNECTED } }
+    }
 }

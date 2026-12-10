@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -111,26 +112,54 @@ class BleLightController(
         scope = scope,
     )
 
+    override fun connectTargets(targetIds: List<String>) {
+        if (!hasConnectPermission()) return
+        val distinctMacs = targetIds
+            .map { it.trim().uppercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        for (mac in distinctMacs) {
+            if (!isDeviceBonded(mac)) {
+                _connectionStates.update { it + (mac to ConnectionStatus.DISCONNECTED) }
+                continue
+            }
+            _states.update { cur ->
+                if (mac in cur) cur else cur + (mac to LightState(isOn = false, brightness = 0.0f))
+            }
+            _connectionStates.update { cur ->
+                if (mac in cur) cur else cur + (mac to ConnectionStatus.DISCONNECTED)
+            }
+            val session = sessions.computeIfAbsent(mac) { DeviceSession() }
+            scope.launch {
+                session.gattOpMutex.withLock {
+                    ensureConnected(mac, session)
+                }
+            }
+        }
+    }
+
     override suspend fun setState(targetId: String, state: LightState) {
-        if (!isDeviceBonded(targetId)) {
-            _connectionStates.update { it + (targetId to ConnectionStatus.DISCONNECTED) }
+        val mac = targetId.trim().uppercase()
+        if (!isDeviceBonded(mac)) {
+            _connectionStates.update { it + (mac to ConnectionStatus.DISCONNECTED) }
             return
         }
         val clean = state.clamped()
-        _states.update { it + (targetId to clean) }
+        _states.update { it + (mac to clean) }
         val tlv = HueBleCodec.encodeCombinedTlv(clean)
-        writeQueue.enqueueCoalesced(targetId, HueBleCodec.CHAR_COMBINED_TLV_UUID, tlv)
+        writeQueue.enqueueCoalesced(mac, HueBleCodec.CHAR_COMBINED_TLV_UUID, tlv)
     }
 
     override suspend fun setPower(targetId: String, on: Boolean) {
-        if (!isDeviceBonded(targetId)) {
-            _connectionStates.update { it + (targetId to ConnectionStatus.DISCONNECTED) }
+        val mac = targetId.trim().uppercase()
+        if (!isDeviceBonded(mac)) {
+            _connectionStates.update { it + (mac to ConnectionStatus.DISCONNECTED) }
             return
         }
-        val prev = _states.value[targetId] ?: LightState(isOn = on, brightness = if (on) 0.5f else 0f)
-        _states.update { it + (targetId to prev.copy(isOn = on)) }
+        val prev = _states.value[mac] ?: LightState(isOn = on, brightness = if (on) 0.5f else 0f)
+        _states.update { it + (mac to prev.copy(isOn = on)) }
         writeQueue.enqueueImmediate(
-            targetId,
+            mac,
             HueBleCodec.CHAR_POWER_UUID,
             HueBleCodec.encodePower(on),
         )
@@ -171,8 +200,9 @@ class BleLightController(
 
     override suspend fun applyScene(scene: MoodScene) {
         for (assignment in scene.assignments) {
-            if (!isDeviceBonded(assignment.hueLightId)) {
-                _connectionStates.update { it + (assignment.hueLightId to ConnectionStatus.DISCONNECTED) }
+            val mac = assignment.hueLightId.trim().uppercase()
+            if (!isDeviceBonded(mac)) {
+                _connectionStates.update { it + (mac to ConnectionStatus.DISCONNECTED) }
                 continue
             }
             val xy = ColorSpace.hexToCieXy(assignment.hex)
@@ -182,10 +212,10 @@ class BleLightController(
                 cieX = xy.x,
                 cieY = xy.y,
             )
-            _states.update { it + (assignment.hueLightId to targetState) }
+            _states.update { it + (mac to targetState) }
             val packet = HueBleCodec.encodeCombinedTlv(targetState, transitionMs = 300)
             writeQueue.enqueueImmediate(
-                assignment.hueLightId,
+                mac,
                 HueBleCodec.CHAR_COMBINED_TLV_UUID,
                 packet,
             )
@@ -193,25 +223,26 @@ class BleLightController(
     }
 
     override suspend fun pulseIdentify(targetId: String) {
-        if (!isDeviceBonded(targetId)) {
-            _connectionStates.update { it + (targetId to ConnectionStatus.DISCONNECTED) }
+        val mac = targetId.trim().uppercase()
+        if (!isDeviceBonded(mac)) {
+            _connectionStates.update { it + (mac to ConnectionStatus.DISCONNECTED) }
             return
         }
-        val previous = _states.value[targetId] ?: LightState(isOn = false, brightness = 0.5f)
+        val previous = _states.value[mac] ?: LightState(isOn = false, brightness = 0.5f)
         writeQueue.enqueueImmediate(
-            targetId,
+            mac,
             HueBleCodec.CHAR_COMBINED_TLV_UUID,
             HueBleCodec.encodeCombinedTlv(previous.copy(isOn = true, brightness = 1.0f)),
         )
         delay(240L)
         writeQueue.enqueueImmediate(
-            targetId,
+            mac,
             HueBleCodec.CHAR_COMBINED_TLV_UUID,
             HueBleCodec.encodeCombinedTlv(previous.copy(isOn = true, brightness = 0.12f)),
         )
         delay(240L)
         writeQueue.enqueueImmediate(
-            targetId,
+            mac,
             HueBleCodec.CHAR_COMBINED_TLV_UUID,
             HueBleCodec.encodeCombinedTlv(previous),
         )
@@ -597,7 +628,7 @@ class BleLightController(
         @SuppressLint("MissingPermission")
         fun startHueScanForBonding(
             context: Context,
-            onDiscovered: (name: String, macAddress: String, bonded: Boolean) -> Unit,
+            onDiscovered: (name: String, macAddress: String, bonded: Boolean, rssi: Int) -> Unit,
         ): (() -> Unit)? {
             val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val scanner = manager?.adapter?.bluetoothLeScanner ?: return null
@@ -618,7 +649,7 @@ class BleLightController(
                     } == true
                     if (name.contains("Hue", ignoreCase = true) || hasHueUuid) {
                         val bonded = device.bondState == BluetoothDevice.BOND_BONDED
-                        onDiscovered(name, device.address, bonded)
+                        onDiscovered(name, device.address.uppercase(), bonded, result.rssi)
                     }
                 }
             }

@@ -25,7 +25,7 @@ import com.vectorglow.data.remote.WifiNetworkHandle
 import com.vectorglow.domain.animation.ColorSpace
 import com.vectorglow.domain.animation.CyclicPalette
 import com.vectorglow.hardware.LightController
-import com.vectorglow.hardware.SimulatedLightController
+import com.vectorglow.hardware.FakeLightController
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -143,7 +143,7 @@ class MoodBrowserCoordinatorTest {
             ),
         )
 
-        val controller = SimulatedLightController(
+        val controller = FakeLightController(
             initialIds = listOf(leftId, centerId, rightId),
         )
         val store = FakeMoodSceneStore(initialScenes)
@@ -1148,7 +1148,7 @@ class MoodBrowserCoordinatorTest {
                 store = store,
                 backendClient = client,
                 profileProvider = { profile },
-                controllerProvider = { SimulatedLightController() },
+                controllerProvider = { FakeLightController() },
             )
 
             // 1. Start background outbox flush holding handle #1 mid-POST
@@ -1206,7 +1206,7 @@ class MoodBrowserCoordinatorTest {
             VectorGlowViewModel.PAGE_MOOD_BROWSER,
             VectorGlowViewModel.PAGE_BULB_MAPPER,
             VectorGlowViewModel.PAGE_CALIBRATION,
-            VectorGlowViewModel.PAGE_ANIMATION,
+            VectorGlowViewModel.PAGE_BLE_SCAN,
         )
         for (page in nonPalettePages) {
             assertNull(

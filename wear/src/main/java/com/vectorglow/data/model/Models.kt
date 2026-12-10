@@ -104,6 +104,41 @@ enum class CapabilityType {
 }
 
 /**
+ * Room zone grouping (`LEFT`, `CENTER`, `RIGHT`) aligned with the 2D `Map Lights` layout.
+ */
+@Serializable
+enum class RoomZone(
+    val areaTag: String,
+    val shortLabel: String,
+    val displayLabel: String,
+) {
+    LEFT("left", "L", "Left"),
+    CENTER("center", "C", "Center"),
+    RIGHT("right", "R", "Right"),
+    ;
+
+    companion object {
+        fun fromAreaTag(raw: String?): RoomZone? = when (raw?.trim()?.lowercase()) {
+            "left", "l" -> LEFT
+            "center", "centre", "c" -> CENTER
+            "right", "r" -> RIGHT
+            else -> null
+        }
+
+        fun forTarget(target: LightTarget): RoomZone {
+            val coordZone = target.coordinate?.let { coord ->
+                when {
+                    coord.uX < 0.333f -> LEFT
+                    coord.uX > 0.667f -> RIGHT
+                    else -> CENTER
+                }
+            }
+            return coordZone ?: fromAreaTag(target.areaTag) ?: CENTER
+        }
+    }
+}
+
+/**
  * Calibrated physical or virtual lamp target within an [AnchorProfile].
  */
 @Serializable
@@ -125,6 +160,7 @@ data class AnchorProfile(
     @SerialName("anchor_profile") val id: AnchorId,
     val targets: List<LightTarget>,
     @SerialName("forward_heading") val forwardHeading: Vec3? = null,
+    @SerialName("zone_vectors") val zoneVectors: Map<RoomZone, Vec3> = emptyMap(),
 )
 
 @Serializable
@@ -241,6 +277,5 @@ enum class ConnectionStatus {
     CONNECTING,
     CONNECTED,
     RECONNECTING,
-    SIMULATED,
     ERROR,
 }

@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -31,9 +32,9 @@ import androidx.wear.compose.material3.HorizontalPageIndicator
 import androidx.wear.compose.material3.HorizontalPagerScaffold
 import com.vectorglow.hardware.BleLightController
 import com.vectorglow.ui.AimingScreen
-import com.vectorglow.ui.AnimationScreen
+import com.vectorglow.ui.BleScanScreen
 import com.vectorglow.ui.BulbMapperScreen
-import com.vectorglow.ui.CalibrationScreen
+import com.vectorglow.ui.GestureCalibrationScreen
 import com.vectorglow.ui.MoodBrowserScreen
 import com.vectorglow.ui.PaletteScreen
 import com.vectorglow.ui.VectorGlowViewModel
@@ -62,12 +63,51 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(checkBlePermissions(context))
             }
 
+            val initialPage = remember { viewModel.determineStartupPage() }
+            val pagerState = rememberPagerState(
+                initialPage = initialPage,
+                pageCount = { VectorGlowViewModel.PAGE_COUNT },
+            )
+            val coroutineScope = rememberCoroutineScope()
+            var hasRequestedStartupPermissions by rememberSaveable { mutableStateOf(false) }
+
             val permissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestMultiplePermissions(),
             ) { results ->
                 hasBlePermissions = results.values.all { it }
                 if (hasBlePermissions) {
                     viewModel.onBlePermissionsGranted()
+                    if (pagerState.currentPage == VectorGlowViewModel.PAGE_BLE_SCAN &&
+                        viewModel.hasBondedBulbs()
+                    ) {
+                        coroutineScope.launch {
+                            pagerState.animateScrollToPage(VectorGlowViewModel.PAGE_PALETTE)
+                        }
+                    }
+                }
+            }
+
+            LaunchedEffect(Unit) {
+                if (!hasBlePermissions && !hasRequestedStartupPermissions) {
+                    hasRequestedStartupPermissions = true
+                    permissionLauncher.launch(BleLightController.requiredRuntimePermissions())
+                }
+            }
+
+            LaunchedEffect(hasBlePermissions) {
+                if (hasBlePermissions && !viewModel.hasBondedBulbs() && !viewModel.uiState.value.isScanningBle) {
+                    viewModel.startBleScan()
+                }
+            }
+
+            LaunchedEffect(uiState.startupRedirectToScan) {
+                if (uiState.startupRedirectToScan) {
+                    viewModel.consumeStartupRedirectToScan()
+                    if (pagerState.currentPage == VectorGlowViewModel.PAGE_PALETTE &&
+                        !pagerState.isScrollInProgress
+                    ) {
+                        pagerState.animateScrollToPage(VectorGlowViewModel.PAGE_BLE_SCAN)
+                    }
                 }
             }
 
@@ -75,6 +115,7 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_START -> {
+                            hasBlePermissions = checkBlePermissions(context)
                             viewModel.startForegroundSensors()
                             if (viewModel.uiState.value.keepScreenOn) {
                                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -103,9 +144,6 @@ class MainActivity : ComponentActivity() {
             }
 
             VectorGlowTheme {
-                val pagerState = rememberPagerState(pageCount = { 6 })
-                val coroutineScope = rememberCoroutineScope()
-
                 LaunchedEffect(pagerState.currentPage) {
                     viewModel.onPageChanged(pagerState.currentPage)
                 }
@@ -129,14 +167,6 @@ class MainActivity : ComponentActivity() {
                                 VectorGlowViewModel.PAGE_AIMING -> AimingScreen(
                                     uiState = uiState,
                                     onCenterTap = viewModel::onAimingScreenTap,
-                                    onSelectDemoBulb = viewModel::setDemoAimAngle,
-                                    onAdjustBrightness = viewModel::nudgeDemoPitch,
-                                    onTogglePower = viewModel::toggleLightPower,
-                                    onOpenCalibration = {
-                                        coroutineScope.launch {
-                                            pagerState.animateScrollToPage(VectorGlowViewModel.PAGE_CALIBRATION)
-                                        }
-                                    },
                                 )
                                 VectorGlowViewModel.PAGE_PALETTE -> PaletteScreen(
                                     uiState = uiState,
@@ -173,15 +203,13 @@ class MainActivity : ComponentActivity() {
                                     onZoneCrossedHaptic = viewModel::onMapperZoneCrossed,
                                     onSaveLayout = viewModel::saveMappedLayout,
                                 )
-                                VectorGlowViewModel.PAGE_CALIBRATION -> CalibrationScreen(
+                                VectorGlowViewModel.PAGE_CALIBRATION -> GestureCalibrationScreen(
                                     uiState = uiState,
+                                )
+                                else -> BleScanScreen(
+                                    uiState = uiState,
+                                    isPageActive = pagerState.currentPage == VectorGlowViewModel.PAGE_BLE_SCAN,
                                     hasBlePermissions = hasBlePermissions,
-                                    onSelectAxis = viewModel::setForearmAxis,
-                                    onSelectTarget = viewModel::selectCalibrationTarget,
-                                    onPulseIdentify = viewModel::pulseSelectedCalibrationBulb,
-                                    onPulseDevice = viewModel::pulseBulb,
-                                    onCalibrateTwoSeconds = viewModel::startTwoSecondCalibration,
-                                    onToggleBleTransport = viewModel::setTransportMode,
                                     onRequestBlePermissions = {
                                         permissionLauncher.launch(BleLightController.requiredRuntimePermissions())
                                     },
@@ -189,14 +217,8 @@ class MainActivity : ComponentActivity() {
                                         if (uiState.isScanningBle) viewModel.stopBleScan() else viewModel.startBleScan()
                                     },
                                     onBondDevice = viewModel::bondBleDevice,
-                                )
-                                else -> AnimationScreen(
-                                    uiState = uiState,
-                                    isPageActive = pagerState.currentPage == VectorGlowViewModel.PAGE_ANIMATION,
-                                    onSelectMode = viewModel::setAnimationMode,
-                                    onTogglePlay = viewModel::toggleAnimationRunning,
-                                    onCycleTimer = viewModel::setAutoStopMinutes,
-                                    onRotaryScrub = viewModel::adjustAnimationRotary,
+                                    onConnectDevice = viewModel::connectBleDevice,
+                                    onPulseDevice = viewModel::pulseBulb,
                                 )
                             }
                         }

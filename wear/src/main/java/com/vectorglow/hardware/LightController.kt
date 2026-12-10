@@ -8,14 +8,13 @@ import kotlinx.coroutines.flow.StateFlow
 /**
  * Backend-agnostic smart light transport contract.
  *
- * Phase 1 uses [BleLightController] (direct BLE GATT to `LCA004` bulbs) and
- * [SimulatedLightController] (local demo state). Future phases can swap in
- * `HueBridgeClipV2Controller` or `VirtualRoomController` without touching spatial math or UI.
+ * Production runs exclusively on [BleLightController] (direct BLE GATT to `LCA004` bulbs).
  */
 interface LightController {
     val states: StateFlow<Map<String, LightState>>
     val connectionStates: StateFlow<Map<String, ConnectionStatus>>
 
+    fun connectTargets(targetIds: List<String>) {}
     suspend fun setState(targetId: String, state: LightState)
     suspend fun setPower(targetId: String, on: Boolean)
     suspend fun setBrightness(targetId: String, brightness: Float)

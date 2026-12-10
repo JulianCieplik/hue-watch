@@ -16,13 +16,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 
 /**
- * Battery-safe Wear OS sensor listener around [Sensor.TYPE_ROTATION_VECTOR] that converts
- * fused watch orientation into world-space ENU forearm pointing vectors.
+ * Battery-safe Wear OS sensor listener around [Sensor.TYPE_ROTATION_VECTOR] (with hardware-only
+ * fallback to [Sensor.TYPE_GAME_ROTATION_VECTOR] if magnetometer-referenced rotation is absent)
+ * that converts fused watch orientation into world-space ENU forearm pointing vectors.
  */
 class OrientationTracker(context: Context) {
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val rotationSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val worldRotationSensor: Sensor? =
+        sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val rotationSensor: Sensor? =
+        worldRotationSensor ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+
+    /** True when backed by magnetometer-referenced [Sensor.TYPE_ROTATION_VECTOR] (persistent across restarts). */
+    val usesWorldReference: Boolean = worldRotationSensor != null
 
     private val _isAvailable = MutableStateFlow(rotationSensor != null)
     val isAvailable: StateFlow<Boolean> = _isAvailable.asStateFlow()
@@ -42,7 +49,7 @@ class OrientationTracker(context: Context) {
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
-                if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR && event.values.size >= 3) {
+                if (event.sensor.type == sensor.type && event.values.size >= 3) {
                     val sample = VectorMath.projectOrientation(event.values, axisProvider())
                     if (sample.forearmVector != Vec3.ZERO) {
                         trySend(sample)

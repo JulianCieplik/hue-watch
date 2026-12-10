@@ -130,23 +130,12 @@ internal object ZoneAimUiMath {
         val zoneBulbs = ZoneTargeting.bulbsInZone(profile, zone)
         if (zoneBulbs.isEmpty()) return null
 
-        var sumR = 0f
-        var sumG = 0f
-        var sumB = 0f
         var sumBrightness = 0f
         var anyOn = false
 
+        val avgColor = averageZoneRgb(zoneBulbs, lightStates, intendedLightStates)
         for (bulb in zoneBulbs) {
             val st = intendedLightStates[bulb.id] ?: lightStates[bulb.id]
-            val rgb = if (st?.cieX != null && st.cieY != null) {
-                ColorSpace.cieXyToRgb(st.cieX, st.cieY, 1f)
-            } else {
-                fallbackWarmRgb
-            }
-            sumR += rgb.r
-            sumG += rgb.g
-            sumB += rgb.b
-
             val bulbOn = st?.isOn ?: true
             val bulbBrightness = if (bulbOn) (st?.brightness ?: 0.5f).coerceIn(0f, 1f) else 0f
             if (bulbOn && bulbBrightness > 0.004f) {
@@ -156,7 +145,6 @@ internal object ZoneAimUiMath {
         }
 
         val count = zoneBulbs.size.toFloat()
-        val avgColor = RgbColor(sumR / count, sumG / count, sumB / count)
         val avgBrightness = (sumBrightness / count).coerceIn(0f, 1f)
         val liveBrightness = if (gesture.mode == GestureMode.DIMMING && gesture.targetBrightness != null) {
             gesture.targetBrightness.coerceIn(0f, 1f)
@@ -176,6 +164,40 @@ internal object ZoneAimUiMath {
             brightness = liveBrightness,
             isOn = isOn,
         )
+    }
+
+    fun computeZoneColorArgb(
+        profile: AnchorProfile,
+        zone: RoomZone,
+        lightStates: Map<String, LightState>,
+        intendedLightStates: Map<String, LightState>,
+    ): Int {
+        val zoneBulbs = ZoneTargeting.bulbsInZone(profile, zone)
+        return averageZoneRgb(zoneBulbs, lightStates, intendedLightStates).toArgbInt()
+    }
+
+    private fun averageZoneRgb(
+        zoneBulbs: List<com.vectorglow.data.model.LightTarget>,
+        lightStates: Map<String, LightState>,
+        intendedLightStates: Map<String, LightState>,
+    ): RgbColor {
+        if (zoneBulbs.isEmpty()) return fallbackWarmRgb
+        var sumR = 0f
+        var sumG = 0f
+        var sumB = 0f
+        for (bulb in zoneBulbs) {
+            val st = intendedLightStates[bulb.id] ?: lightStates[bulb.id]
+            val rgb = if (st?.cieX != null && st.cieY != null) {
+                ColorSpace.cieXyToRgb(st.cieX, st.cieY, 1f)
+            } else {
+                fallbackWarmRgb
+            }
+            sumR += rgb.r
+            sumG += rgb.g
+            sumB += rgb.b
+        }
+        val count = zoneBulbs.size.toFloat()
+        return RgbColor(sumR / count, sumG / count, sumB / count)
     }
 
     fun resolveCalibrationZoneSelection(
@@ -212,6 +234,12 @@ internal object ZoneAimUiMath {
 enum class PalettePinMode {
     SINGLE_LIGHT_LOCK,
     HARMONY_ROTATION,
+}
+
+enum class CalibrationStage {
+    IDLE,
+    CONFIRMING,
+    CAPTURING,
 }
 
 data class DiscoveredHueDevice(
@@ -266,9 +294,12 @@ data class VectorGlowUiState(
     // Calibration & BLE scan state
     val selectedCalibrationZone: RoomZone = RoomZone.LEFT,
     val selectedCalibrationTargetId: String = DefaultProfiles.defaultLightIds.first(),
+    val calibrationStage: CalibrationStage = CalibrationStage.IDLE,
     val isCalibrating: Boolean = false,
     val calibrationProgress: Float = 0f,
+    val calibrationRemainingSeconds: Float = 2.0f,
     val calibrationSampleCount: Int = 0,
+    val calibrationFeedbackMessage: String? = null,
     val discoveredDevices: List<DiscoveredHueDevice> = emptyList(),
     val isScanningBle: Boolean = false,
     val startupRedirectToScan: Boolean = false,
@@ -335,6 +366,7 @@ class VectorGlowViewModel internal constructor(
     private var sensorJob: Job? = null
     private var idleWatchdogJob: Job? = null
     private var calibrationJob: Job? = null
+    private var calibrationFeedbackJob: Job? = null
     private var blackoutPulseJob: Job? = null
     private var startupAutoConnectJob: Job? = null
     private var stopScanHandle: (() -> Unit)? = null
@@ -727,6 +759,11 @@ class VectorGlowViewModel internal constructor(
         if (prevPage == PAGE_MOOD_BROWSER && page != PAGE_MOOD_BROWSER) {
             moodCoordinator.onLeftBrowserPage()
         }
+        if (prevPage == PAGE_CALIBRATION && page != PAGE_CALIBRATION &&
+            _uiState.value.calibrationStage != CalibrationStage.IDLE
+        ) {
+            cancelCalibration()
+        }
         val isAimPage = (page == PAGE_AIMING)
         if (!isAimPage) {
             commitPendingZoneDimIfAny(nowMs = now)
@@ -773,6 +810,7 @@ class VectorGlowViewModel internal constructor(
             state.activePage == PAGE_BLE_SCAN ||
             state.isScanningBle ||
             state.isCalibrating ||
+            state.calibrationStage != CalibrationStage.IDLE ||
             pendingBondMac != null ||
             state.discoveredDevices.any { it.bonding } ||
             state.gesture.lockedTargetId != null ||
@@ -788,6 +826,7 @@ class VectorGlowViewModel internal constructor(
         state.activePage != PAGE_AIMING ||
             state.isScanningBle ||
             state.isCalibrating ||
+            state.calibrationStage != CalibrationStage.IDLE ||
             pendingBondMac != null ||
             state.discoveredDevices.any { it.bonding } ||
             state.gesture.lockedTargetId != null ||
@@ -1295,8 +1334,74 @@ class VectorGlowViewModel internal constructor(
 
     fun selectCalibrationZone(zone: RoomZone) {
         gestureMachine.touch(System.currentTimeMillis())
-        if (ZoneTargeting.bulbsInZone(_uiState.value.activeProfile, zone).isEmpty()) return
-        _uiState.update { it.copy(selectedCalibrationZone = zone) }
+        if (_uiState.value.calibrationStage != CalibrationStage.IDLE) return
+        if (ZoneTargeting.bulbsInZone(_uiState.value.activeProfile, zone).isEmpty()) {
+            showCalibrationFeedback("No lights in zone")
+            return
+        }
+        calibrationFeedbackJob?.cancel()
+        _uiState.update {
+            it.copy(
+                selectedCalibrationZone = zone,
+                calibrationFeedbackMessage = null,
+            )
+        }
+    }
+
+    fun requestCalibrationConfirmation() {
+        val state = _uiState.value
+        if (state.calibrationStage != CalibrationStage.IDLE) return
+        val zone = state.selectedCalibrationZone
+        if (ZoneTargeting.bulbsInZone(state.activeProfile, zone).isEmpty()) {
+            showCalibrationFeedback("No lights in zone")
+            return
+        }
+        gestureMachine.touch(System.currentTimeMillis())
+        calibrationFeedbackJob?.cancel()
+        _uiState.update {
+            it.copy(
+                calibrationStage = CalibrationStage.CONFIRMING,
+                calibrationFeedbackMessage = null,
+            )
+        }
+    }
+
+    fun confirmAndStartCalibration() {
+        startTwoSecondCalibration()
+    }
+
+    fun cancelCalibration() {
+        gestureMachine.touch(System.currentTimeMillis())
+        calibrationJob?.cancel()
+        calibrationJob = null
+        calibrationSamples.clear()
+        val now = System.currentTimeMillis()
+        _uiState.update { cur ->
+            val next = cur.copy(
+                calibrationStage = CalibrationStage.IDLE,
+                isCalibrating = false,
+                calibrationProgress = 0f,
+                calibrationRemainingSeconds = 2.0f,
+                calibrationSampleCount = 0,
+                calibrationFeedbackMessage = null,
+            )
+            next.copy(keepScreenOn = computeKeepScreenOn(next, now))
+        }
+    }
+
+    private fun showCalibrationFeedback(message: String, durationMs: Long = 1800L) {
+        calibrationFeedbackJob?.cancel()
+        _uiState.update { it.copy(calibrationFeedbackMessage = message) }
+        calibrationFeedbackJob = viewModelScope.launch {
+            delay(durationMs)
+            _uiState.update { cur ->
+                if (cur.calibrationFeedbackMessage == message) {
+                    cur.copy(calibrationFeedbackMessage = null)
+                } else {
+                    cur
+                }
+            }
+        }
     }
 
     fun selectCalibrationTarget(targetId: String) {
@@ -1529,11 +1634,21 @@ class VectorGlowViewModel internal constructor(
         val zone = state.selectedCalibrationZone
         if (ZoneTargeting.bulbsInZone(state.activeProfile, zone).isEmpty()) return
         gestureMachine.touch(System.currentTimeMillis())
+        calibrationFeedbackJob?.cancel()
         calibrationSamples.clear()
 
         calibrationJob = viewModelScope.launch {
+            val startNow = System.currentTimeMillis()
             _uiState.update {
-                it.copy(isCalibrating = true, calibrationProgress = 0f, calibrationSampleCount = 0)
+                val next = it.copy(
+                    calibrationStage = CalibrationStage.CAPTURING,
+                    isCalibrating = true,
+                    calibrationProgress = 0f,
+                    calibrationRemainingSeconds = 2.0f,
+                    calibrationSampleCount = 0,
+                    calibrationFeedbackMessage = null,
+                )
+                next.copy(keepScreenOn = computeKeepScreenOn(next, startNow))
             }
             val totalSteps = 50
             val stepMs = calibrationStepMs
@@ -1542,9 +1657,12 @@ class VectorGlowViewModel internal constructor(
                 if (!_uiState.value.sensorAvailable || calibrationSamples.size < i) {
                     calibrationSamples.add(_uiState.value.liveVector.normalized())
                 }
+                val progress = i / totalSteps.toFloat()
+                val remainingSeconds = (2.0f * (1f - progress)).coerceAtLeast(0f)
                 _uiState.update {
                     it.copy(
-                        calibrationProgress = i / totalSteps.toFloat(),
+                        calibrationProgress = progress,
+                        calibrationRemainingSeconds = remainingSeconds,
                         calibrationSampleCount = calibrationSamples.size,
                     )
                 }
@@ -1553,6 +1671,7 @@ class VectorGlowViewModel internal constructor(
             if (averaged != Vec3.ZERO) {
                 repository.saveCalibratedZoneVector(zone, averaged)
             }
+            val doneMessage = "${zone.displayLabel} Calibrated"
             _uiState.update { cur ->
                 val curProfile = cur.activeProfile
                 val updatedProfile = if (averaged != Vec3.ZERO) {
@@ -1560,17 +1679,27 @@ class VectorGlowViewModel internal constructor(
                 } else {
                     curProfile
                 }
-                val nextZone = ZoneAimUiMath.nextUncalibratedNonEmptyZone(
-                    profile = updatedProfile,
-                    justCalibrated = zone,
-                )
-                cur.copy(
+                val updatedProfiles = if (averaged != Vec3.ZERO) {
+                    cur.settings.profiles + (AnchorId.COUCH to updatedProfile)
+                } else {
+                    cur.settings.profiles
+                }
+                val next = cur.copy(
+                    settings = cur.settings.copy(profiles = updatedProfiles),
+                    calibrationStage = CalibrationStage.IDLE,
                     isCalibrating = false,
                     calibrationProgress = 1f,
-                    selectedCalibrationZone = nextZone,
-                    statusMessage = "Calibrated ${zone.displayLabel}",
+                    calibrationRemainingSeconds = 0f,
+                    selectedCalibrationZone = if (averaged != Vec3.ZERO) {
+                        ZoneAimUiMath.nextUncalibratedNonEmptyZone(updatedProfile, zone)
+                    } else {
+                        zone
+                    },
+                    statusMessage = doneMessage,
                 )
+                next.copy(keepScreenOn = computeKeepScreenOn(next, System.currentTimeMillis()))
             }
+            showCalibrationFeedback(doneMessage)
             recomputeFieldProjection()
             haptics.doubleTapLock()
         }
@@ -1795,6 +1924,7 @@ class VectorGlowViewModel internal constructor(
         runCatching { getApplication<Application>().unregisterReceiver(bondStateReceiver) }
         startupAutoConnectJob?.cancel()
         calibrationJob?.cancel()
+        calibrationFeedbackJob?.cancel()
         blackoutPulseJob?.cancel()
         moodCoordinator.dispose()
         stopForegroundSensorsAndDisconnect()

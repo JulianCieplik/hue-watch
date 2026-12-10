@@ -205,6 +205,11 @@ class MainActivity : ComponentActivity() {
                                 )
                                 VectorGlowViewModel.PAGE_CALIBRATION -> GestureCalibrationScreen(
                                     uiState = uiState,
+                                    onSelectZone = viewModel::selectCalibrationZone,
+                                    onPulseZone = viewModel::pulseSelectedCalibrationZone,
+                                    onRequestCalibration = viewModel::requestCalibrationConfirmation,
+                                    onConfirmCalibration = viewModel::confirmAndStartCalibration,
+                                    onCancelCalibration = viewModel::cancelCalibration,
                                 )
                                 else -> BleScanScreen(
                                     uiState = uiState,

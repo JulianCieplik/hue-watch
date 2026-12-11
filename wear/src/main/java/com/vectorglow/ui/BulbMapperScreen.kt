@@ -41,7 +41,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.DefaultProfiles
 import com.vectorglow.data.model.LightTarget
@@ -193,7 +192,7 @@ fun BulbMapperScreen(
     }
 
     ScreenScaffold(
-        timeText = { TimeText() },
+        timeText = {},
         modifier = Modifier
             .fillMaxSize()
             .background(NightPalette.Black),

@@ -88,7 +88,6 @@ import androidx.wear.compose.material3.ProgressIndicatorDefaults
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.SurfaceTransformation
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import androidx.wear.compose.material3.lazy.TransformationSpec
 import androidx.wear.compose.material3.lazy.rememberTransformationSpec
 import androidx.wear.compose.material3.lazy.transformedHeight
@@ -421,7 +420,7 @@ fun MoodBrowserScreen(
 
     ScreenScaffold(
         scrollInfoProvider = scaffoldScrollInfoProvider,
-        timeText = { TimeText() },
+        timeText = {},
         // Disable right-edge ScrollIndicator so it never overlaps the 3 o'clock mic button.
         scrollIndicator = {},
         modifier = Modifier

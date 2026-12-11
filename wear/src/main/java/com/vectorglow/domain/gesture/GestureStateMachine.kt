@@ -25,6 +25,7 @@ sealed interface HapticCue {
     data class DimStep(val percentStep: Int) : HapticCue
     data object DimReleased : HapticCue
     data object DimConfirmed : HapticCue
+    data class DimStillnessLocked(val targetId: String, val brightness: Float) : HapticCue
     data object AimResumed : HapticCue
 }
 
@@ -41,6 +42,9 @@ data class GestureConfig(
     val motionWakeCosThreshold: Float = 0.9990f,
     val dimStepHysteresis: Float = 0.015f,
     val dimStepCooldownMs: Long = 60L,
+    val stillnessAutoLockMs: Long = 2_000L,
+    val stillnessBrightnessDeadband: Float = 0.02f,
+    val stillnessPitchDeadbandDeg: Float = 2.5f,
     val confirmFaceDownMaxZ: Float = -0.35f,
     val resumeFaceUpMinZ: Float = 0.45f,
     val resumeHoldMs: Long = 1_500L,
@@ -57,6 +61,7 @@ data class GestureSnapshot(
     val inactivityRemainingMs: Long,
     val hapticCues: List<HapticCue>,
     val resumeProgress: Float = 0f,
+    val stillnessProgress: Float = 0f,
 ) {
     val lockedZone: RoomZone?
         get() = RoomZone.fromAreaTag(lockedTargetId)
@@ -197,6 +202,9 @@ class GestureStateMachine(
     private var currentBrightness: Float = 0.5f
     private var lastHapticStepBucket: Int = -1
     private var lastHapticStepTimeMs: Long = 0L
+    private var stillnessSinceMs: Long? = null
+    private var stillnessBrightnessAnchor: Float = 0f
+    private var stillnessPitchAnchorDeg: Float = 0f
     private var bedNightSafeActivated: Boolean = false
     private var lockedTargetWasOff: Boolean = false
     private var resumeUpSinceMs: Long? = null
@@ -236,6 +244,7 @@ class GestureStateMachine(
             lockedTargetId = null
             steadyReferenceVector = null
             resumeUpSinceMs = null
+            clearStillnessTimer()
         }
         if (mode == GestureMode.PAUSED) {
             if (canResumeAiming && lastWatchFaceUpZ >= config.resumeFaceUpMinZ) {
@@ -252,6 +261,8 @@ class GestureStateMachine(
                 resumeUpSinceMs = null
             }
         }
+        autoLockAfterStillness(nowMs, cues)
+
         val remaining = if (isAnimationActive) {
             config.idleTimeoutMs
         } else {
@@ -268,6 +279,7 @@ class GestureStateMachine(
             inactivityRemainingMs = remaining,
             hapticCues = cues,
             resumeProgress = pauseResumeProgress(nowMs),
+            stillnessProgress = stillnessProgressAt(nowMs),
         )
     }
 
@@ -347,6 +359,7 @@ class GestureStateMachine(
             steadyReferenceVector = null
             bedNightSafeActivated = false
             resumeUpSinceMs = null
+            clearStillnessTimer()
             touch(nowMs)
             cues += HapticCue.DimConfirmed
         }
@@ -356,6 +369,7 @@ class GestureStateMachine(
             lockedTargetId = null
             steadyReferenceVector = null
             resumeUpSinceMs = null
+            clearStillnessTimer()
         }
 
         when (mode) {
@@ -433,6 +447,7 @@ class GestureStateMachine(
                     lockedTargetId = null
                     steadyReferenceVector = null
                     bedNightSafeActivated = false
+                    clearStillnessTimer()
                     cues += HapticCue.DimReleased
 
                     if (bestId != null) {
@@ -465,6 +480,7 @@ class GestureStateMachine(
                     }.coerceIn(0f, 1f)
 
                     currentBrightness = mapped
+                    updateStillnessTimerIfAdjusted(nowMs, currentBrightness, filteredElevationDeg)
                     val candidateBucket = floor((mapped * 20f) + 1e-4f).toInt().coerceIn(0, 20)
                     val prevBucket = lastHapticStepBucket
                     if (prevBucket >= 0 && candidateBucket != prevBucket) {
@@ -486,6 +502,8 @@ class GestureStateMachine(
             }
         }
 
+        autoLockAfterStillness(nowMs, cues)
+
         val remaining = if (isAnimationActive) {
             config.idleTimeoutMs
         } else {
@@ -503,6 +521,7 @@ class GestureStateMachine(
             inactivityRemainingMs = remaining,
             hapticCues = cues,
             resumeProgress = pauseResumeProgress(nowMs),
+            stillnessProgress = stillnessProgressAt(nowMs),
         )
     }
 
@@ -534,10 +553,7 @@ class GestureStateMachine(
                 }
             }
             GestureMode.DIMMING -> {
-                mode = GestureMode.AIMING
-                lockedTargetId = null
-                steadyReferenceVector = null
-                bedNightSafeActivated = false
+                releaseControlState(cues = null)
                 cues += HapticCue.DimReleased
             }
             GestureMode.PAUSED, GestureMode.IDLE -> {
@@ -593,6 +609,53 @@ class GestureStateMachine(
         steadyReferenceVector = null
         bedNightSafeActivated = false
         resumeUpSinceMs = null
+        clearStillnessTimer()
+    }
+
+    private fun updateStillnessTimerIfAdjusted(
+        nowMs: Long,
+        brightness: Float,
+        pitchDeg: Float,
+    ) {
+        if (stillnessSinceMs == null) {
+            stillnessSinceMs = nowMs
+            stillnessBrightnessAnchor = brightness
+            stillnessPitchAnchorDeg = pitchDeg
+            return
+        }
+
+        val brightnessChanged = abs(brightness - stillnessBrightnessAnchor) >= config.stillnessBrightnessDeadband
+        val pitchChanged = abs(pitchDeg - stillnessPitchAnchorDeg) >= config.stillnessPitchDeadbandDeg
+        if (brightnessChanged || pitchChanged) {
+            stillnessSinceMs = nowMs
+            stillnessBrightnessAnchor = brightness
+            stillnessPitchAnchorDeg = pitchDeg
+        }
+    }
+
+    private fun stillnessProgressAt(nowMs: Long): Float {
+        if (mode != GestureMode.DIMMING) return 0f
+        val sinceMs = stillnessSinceMs ?: return 0f
+        val durationMs = config.stillnessAutoLockMs.coerceAtLeast(1L)
+        return ((nowMs - sinceMs).coerceAtLeast(0L).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun autoLockAfterStillness(nowMs: Long, cues: MutableList<HapticCue>) {
+        if (mode != GestureMode.DIMMING || stillnessProgressAt(nowMs) < 1f) return
+        val targetId = lockedTargetId ?: return
+        cues += HapticCue.DimStillnessLocked(targetId, currentBrightness)
+        mode = GestureMode.AIMING
+        lockedTargetId = null
+        steadyReferenceVector = null
+        bedNightSafeActivated = false
+        resumeUpSinceMs = null
+        clearStillnessTimer()
+    }
+
+    private fun clearStillnessTimer() {
+        stillnessSinceMs = null
+        stillnessBrightnessAnchor = 0f
+        stillnessPitchAnchorDeg = 0f
     }
 
     private fun pauseResumeProgress(nowMs: Long): Float {
@@ -625,6 +688,9 @@ class GestureStateMachine(
             existing?.brightness?.coerceIn(0f, 1f) ?: 0.5f
         }
         currentBrightness = baseBrightness
+        stillnessSinceMs = nowMs
+        stillnessBrightnessAnchor = currentBrightness
+        stillnessPitchAnchorDeg = elevDeg
         lastHapticStepBucket = floor((currentBrightness * 20f) + 1e-4f).toInt().coerceIn(0, 20)
         lastHapticStepTimeMs = nowMs - config.dimStepCooldownMs
         lastActivityMs = nowMs

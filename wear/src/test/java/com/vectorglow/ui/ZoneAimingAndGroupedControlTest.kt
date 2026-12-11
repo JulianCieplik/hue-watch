@@ -22,12 +22,15 @@ import com.vectorglow.data.storage.PersistedSettings
 import com.vectorglow.data.storage.ProfileRepository
 import com.vectorglow.data.storage.SettingsCodec
 import com.vectorglow.domain.animation.ColorSpace
+import com.vectorglow.domain.gesture.HapticCue
 import com.vectorglow.domain.gesture.GestureMode
+import com.vectorglow.domain.gesture.GestureSnapshot
 import com.vectorglow.domain.gesture.ZoneTargeting
 import com.vectorglow.domain.math.VectorMath
 import com.vectorglow.hardware.LightController
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -159,6 +162,108 @@ class ZoneAimingAndGroupedControlTest {
         val horiz = Vec3(baseHorizontal.x, baseHorizontal.y, 0f).normalized()
         val rad = (pitchDeg * PI / 180.0).toFloat()
         return Vec3(horiz.x * cos(rad), horiz.y * cos(rad), sin(rad)).normalized()
+    }
+
+    private data class StillnessFixture(
+        val viewModel: VectorGlowViewModel,
+        val controller: RecordingLightController,
+        val leftBulbIds: List<String>,
+        val leftDirection: Vec3,
+        val rightDirection: Vec3,
+    )
+
+    private suspend fun createStillnessFixture(): StillnessFixture {
+        val leftBulbIds = listOf("11:22:33:44:55:11", "11:22:33:44:55:12")
+        val rightBulbId = "11:22:33:44:55:13"
+        val leftDirection = Vec3(-1f, 0f, 0f)
+        val rightDirection = Vec3(1f, 0f, 0f)
+        val profile = AnchorProfile(
+            id = AnchorId.COUCH,
+            targets = listOf(
+                LightTarget(leftBulbIds[0], "Left A", "left", leftDirection, coordinate = BulbCoordinate(0.15f, 0.45f)),
+                LightTarget(leftBulbIds[1], "Left B", "left", leftDirection, coordinate = BulbCoordinate(0.25f, 0.60f)),
+                LightTarget(rightBulbId, "Right", "right", rightDirection, coordinate = BulbCoordinate(0.85f, 0.45f)),
+            ),
+            zoneVectors = mapOf(
+                RoomZone.LEFT to leftDirection,
+                RoomZone.RIGHT to rightDirection,
+            ),
+        )
+        val dataStore = InMemoryPreferencesDataStore()
+        val settingsKey = stringPreferencesKey("persisted_settings_v1")
+        dataStore.edit { prefs ->
+            prefs[settingsKey] = SettingsCodec.encodeSettings(
+                PersistedSettings(
+                    activeAnchor = AnchorId.COUCH,
+                    profiles = mapOf(AnchorId.COUCH to profile),
+                ),
+            )
+        }
+        val repository = ProfileRepository(dataStore, InMemoryMigrationFlagStore())
+        val controller = RecordingLightController(
+            mapOf(
+                leftBulbIds[0] to LightState(isOn = true, brightness = 0.50f),
+                leftBulbIds[1] to LightState(isOn = true, brightness = 0.50f),
+                rightBulbId to LightState(isOn = true, brightness = 0.70f),
+            ),
+        )
+        val viewModel = createViewModel(repository, controller, leftBulbIds + rightBulbId)
+        viewModel.uiState.first { it.hasLoadedPersistedSettings }
+        viewModel.onPageChanged(VectorGlowViewModel.PAGE_AIMING)
+        return StillnessFixture(viewModel, controller, leftBulbIds, leftDirection, rightDirection)
+    }
+
+    private fun beginLeftDimming(fixture: StillnessFixture) {
+        fixture.viewModel.handleLiveVector(fixture.leftDirection, nowMs = 1_000L)
+        assertEquals(RoomZone.LEFT, fixture.viewModel.uiState.value.gesture.lockedZone)
+        fixture.viewModel.onAimingScreenTapAt(nowMs = 1_100L)
+        assertEquals(GestureMode.DIMMING, fixture.viewModel.uiState.value.gesture.mode)
+    }
+
+    private fun holdSteadyUntilAutoLock(
+        fixture: StillnessFixture,
+        pitchDeg: Float = 12f,
+    ): Pair<Long, GestureSnapshot> {
+        val viewModel = fixture.viewModel
+        var nowMs = 1_200L
+        viewModel.handleLiveVector(vectorWithPitchDeg(fixture.leftDirection, pitchDeg), nowMs)
+
+        var stillSinceMs: Long? = null
+        var candidateSinceMs: Long? = null
+        var stableSamples = 0
+        var samples = 0
+        while (stableSamples < 10 && samples < 160) {
+            nowMs += 50L
+            viewModel.handleLiveVector(vectorWithPitchDeg(fixture.leftDirection, pitchDeg), nowMs)
+            val progress = viewModel.uiState.value.gesture.stillnessProgress
+            if (progress <= 0f) {
+                candidateSinceMs = null
+                stableSamples = 0
+            } else {
+                val observedSinceMs = nowMs - (progress * 2_000f).roundToLong()
+                if (observedSinceMs == candidateSinceMs) {
+                    stableSamples++
+                } else {
+                    candidateSinceMs = observedSinceMs
+                    stableSamples = 1
+                }
+            }
+            samples++
+        }
+        stillSinceMs = candidateSinceMs
+        assertTrue("Expected the steady pitch to start a stillness hold", stillSinceMs != null)
+
+        val lockAtMs = stillSinceMs!! + 2_000L
+        var jitterSample = 0
+        while (nowMs < lockAtMs) {
+            nowMs = (nowMs + 100L).coerceAtMost(lockAtMs)
+            val pitch = pitchDeg + if (jitterSample++ % 2 == 0) 0.1f else -0.1f
+            viewModel.handleLiveVector(vectorWithPitchDeg(fixture.leftDirection, pitch), nowMs)
+            if (nowMs < lockAtMs) {
+                assertEquals(GestureMode.DIMMING, viewModel.uiState.value.gesture.mode)
+            }
+        }
+        return lockAtMs to viewModel.uiState.value.gesture
     }
 
     @Test
@@ -312,6 +417,90 @@ class ZoneAimingAndGroupedControlTest {
         assertEquals(0f, controller.states.value.getValue(mac1).brightness, 1e-4f)
         assertEquals(0f, controller.states.value.getValue(mac2).brightness, 1e-4f)
         assertTrue(controller.states.value.getValue(mac3).isOn)
+    }
+
+    @Test
+    fun `two seconds of stillness auto-locks zone brightness and blocks that zone during cooldown`() = runTest(testDispatcher) {
+        val fixture = createStillnessFixture()
+        beginLeftDimming(fixture)
+
+        val (lockAtMs, lockedSnapshot) = holdSteadyUntilAutoLock(fixture)
+        val lockCue = lockedSnapshot.hapticCues.filterIsInstance<HapticCue.DimStillnessLocked>().single()
+
+        assertEquals("LEFT", lockCue.targetId)
+        assertTrue(lockCue.brightness > 0.50f)
+        assertEquals(GestureMode.AIMING, lockedSnapshot.mode)
+        assertNull(lockedSnapshot.lockedZone)
+        assertEquals(lockAtMs + 4_000L, fixture.viewModel.uiState.value.zoneCooldownUntilMs[RoomZone.LEFT])
+
+        advanceUntilIdle()
+        fixture.leftBulbIds.forEach { id ->
+            assertEquals(lockCue.brightness, fixture.controller.states.value.getValue(id).brightness, 1e-3f)
+        }
+
+        fixture.viewModel.handleLiveVector(fixture.leftDirection, nowMs = lockAtMs + 100L)
+        assertNull(fixture.viewModel.uiState.value.gesture.lockedZone)
+    }
+
+    @Test
+    fun `stillness auto-lock commits zero brightness as off for every bulb in the zone`() = runTest(testDispatcher) {
+        val fixture = createStillnessFixture()
+        beginLeftDimming(fixture)
+
+        val (_, lockedSnapshot) = holdSteadyUntilAutoLock(fixture, pitchDeg = -18f)
+        val lockCue = lockedSnapshot.hapticCues.filterIsInstance<HapticCue.DimStillnessLocked>().single()
+        assertEquals(0f, lockCue.brightness, 1e-4f)
+
+        advanceUntilIdle()
+        fixture.leftBulbIds.forEach { id ->
+            val state = fixture.controller.states.value.getValue(id)
+            assertFalse(state.isOn)
+            assertEquals(0f, state.brightness, 1e-4f)
+        }
+    }
+
+    @Test
+    fun `brightness movement beyond deadband resets stillness and keeps aim attached`() = runTest(testDispatcher) {
+        val fixture = createStillnessFixture()
+        beginLeftDimming(fixture)
+        fixture.viewModel.handleLiveVector(vectorWithPitchDeg(fixture.leftDirection, 12f), nowMs = 1_200L)
+
+        for (step in 1..30) {
+            fixture.viewModel.handleLiveVector(
+                vectorWithPitchDeg(fixture.leftDirection, 12f),
+                nowMs = 1_200L + step * 50L,
+            )
+        }
+        val brightnessBeforeAdjustment = fixture.viewModel.uiState.value.gesture.targetBrightness!!
+        assertTrue(fixture.viewModel.uiState.value.gesture.stillnessProgress > 0f)
+
+        fixture.viewModel.handleLiveVector(vectorWithPitchDeg(fixture.leftDirection, 35f), nowMs = 2_800L)
+        val afterAdjustment = fixture.viewModel.uiState.value.gesture
+        assertTrue(kotlin.math.abs(afterAdjustment.targetBrightness!! - brightnessBeforeAdjustment) >= 0.02f)
+        assertEquals(0f, afterAdjustment.stillnessProgress, 1e-4f)
+        assertEquals(GestureMode.DIMMING, afterAdjustment.mode)
+        assertEquals(RoomZone.LEFT, afterAdjustment.lockedZone)
+    }
+
+    @Test
+    fun `zone cooldown blocks only that zone and expires after four seconds`() = runTest(testDispatcher) {
+        val fixture = createStillnessFixture()
+        beginLeftDimming(fixture)
+        val (lockAtMs, _) = holdSteadyUntilAutoLock(fixture)
+        val cooldownUntilMs = lockAtMs + 4_000L
+
+        fixture.viewModel.handleLiveVector(fixture.leftDirection, nowMs = lockAtMs + 100L)
+        assertNull(fixture.viewModel.uiState.value.gesture.lockedZone)
+
+        fixture.viewModel.handleLiveVector(fixture.rightDirection, nowMs = lockAtMs + 200L)
+        assertEquals(RoomZone.RIGHT, fixture.viewModel.uiState.value.gesture.lockedZone)
+
+        fixture.viewModel.handleLiveVector(fixture.leftDirection, nowMs = cooldownUntilMs - 1L)
+        assertNull(fixture.viewModel.uiState.value.gesture.lockedZone)
+
+        fixture.viewModel.handleLiveVector(fixture.leftDirection, nowMs = cooldownUntilMs)
+        assertEquals(RoomZone.LEFT, fixture.viewModel.uiState.value.gesture.lockedZone)
+        assertFalse(RoomZone.LEFT in fixture.viewModel.uiState.value.zoneCooldownUntilMs)
     }
 
     @Test

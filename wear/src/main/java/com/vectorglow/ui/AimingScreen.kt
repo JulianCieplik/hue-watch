@@ -48,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import com.vectorglow.data.model.LightTarget
 import com.vectorglow.data.model.RoomZone
 import com.vectorglow.domain.animation.ColorSpace
@@ -203,6 +202,7 @@ fun AimingScreen(
     // Roll-down confirmation pulse around the hanging lamp
     var prevMode by remember { mutableStateOf(uiState.gesture.mode) }
     val confirmPulse = remember { Animatable(1f) }
+    var stillnessLockFeedbackZone by remember { mutableStateOf<RoomZone?>(null) }
     LaunchedEffect(uiState.gesture.mode, uiState.gesture.hapticCues) {
         val confirmed = HapticCue.DimConfirmed in uiState.gesture.hapticCues ||
             (prevMode != GestureMode.PAUSED && uiState.gesture.mode == GestureMode.PAUSED)
@@ -216,8 +216,15 @@ fun AimingScreen(
         }
     }
 
+    LaunchedEffect(uiState.stillnessLockFeedbackSequence) {
+        val zone = uiState.stillnessLockedZone ?: return@LaunchedEffect
+        stillnessLockFeedbackZone = zone
+        delay(1_200L)
+        stillnessLockFeedbackZone = null
+    }
+
     ScreenScaffold(
-        timeText = { TimeText() },
+        timeText = {},
         modifier = Modifier
             .fillMaxSize()
             .background(NightPalette.Black),
@@ -487,6 +494,23 @@ fun AimingScreen(
                     )
                 }
 
+                val stillnessProgress = uiState.gesture.stillnessProgress
+                if (stillnessProgress >= 0.175f) {
+                    val stillnessRingRadius = lampRadius + 5.dp.toPx()
+                    drawArc(
+                        color = AimVisualMath.CyanAccent.copy(alpha = 0.35f + 0.35f * stillnessProgress),
+                        startAngle = -90f,
+                        sweepAngle = 360f * stillnessProgress,
+                        useCenter = false,
+                        topLeft = Offset(
+                            lampCx - stillnessRingRadius,
+                            lampCy - stillnessRingRadius,
+                        ),
+                        size = Size(stillnessRingRadius * 2f, stillnessRingRadius * 2f),
+                        style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                }
+
                 // 6. Right-Edge Brightness / Dim Status Arc (-42° to +42° around 3 o'clock)
                 drawArc(
                     color = Color.White.copy(alpha = 0.14f),
@@ -569,6 +593,20 @@ fun AimingScreen(
                     Color.White.copy(alpha = moonAlpha)
                 }
                 drawCrescentMoonIcon(center = moonCenter, sizePx = 13.dp.toPx(), color = moonTint)
+            }
+
+            stillnessLockFeedbackZone?.let { zone ->
+                Text(
+                    text = "${zone.displayLabel} Locked",
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .offset(y = (-16).dp),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White.copy(alpha = 0.78f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                )
             }
 
             // Tap clutch target directly over the hanging lamp globe

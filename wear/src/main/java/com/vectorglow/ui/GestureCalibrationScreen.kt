@@ -57,7 +57,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import com.vectorglow.data.model.RoomZone
 import com.vectorglow.data.model.Vec3
 import com.vectorglow.domain.gesture.ZoneTargeting
@@ -111,7 +110,7 @@ fun GestureCalibrationScreen(
     val selectedIsSaved = profile.zoneVectors[selectedZone]?.let { it != Vec3.ZERO } == true
 
     ScreenScaffold(
-        timeText = { TimeText() },
+        timeText = {},
         modifier = Modifier
             .fillMaxSize()
             .background(NightPalette.Black),

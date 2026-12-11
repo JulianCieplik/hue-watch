@@ -65,7 +65,6 @@ import androidx.wear.compose.foundation.hierarchicalFocusGroup
 import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.remote.MoodGenerationPhase
@@ -177,7 +176,7 @@ fun PaletteScreen(
     }
 
     ScreenScaffold(
-        timeText = { TimeText() },
+        timeText = {},
         modifier = Modifier
             .fillMaxSize()
             .background(NightPalette.Black)

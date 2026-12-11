@@ -39,7 +39,6 @@ import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import com.vectorglow.data.model.ConnectionStatus
 import com.vectorglow.data.model.RoomZone
 import com.vectorglow.ui.theme.NightPalette
@@ -200,7 +199,7 @@ fun BleScanScreen(
 
     ScreenScaffold(
         scrollInfoProvider = ScrollInfoProvider(listState),
-        timeText = { TimeText() },
+        timeText = {},
         modifier = Modifier
             .fillMaxSize()
             .background(NightPalette.Black)

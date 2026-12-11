@@ -276,6 +276,9 @@ data class VectorGlowUiState(
     val lightStates: Map<String, LightState> = emptyMap(),
     val intendedLightStates: Map<String, LightState> = emptyMap(),
     val aimedZone: AimedZoneUiState? = null,
+    val zoneCooldownUntilMs: Map<RoomZone, Long> = emptyMap(),
+    val stillnessLockedZone: RoomZone? = null,
+    val stillnessLockFeedbackSequence: Int = 0,
     val isBlackoutDipActive: Boolean = false,
     val connectionStates: Map<String, ConnectionStatus> = emptyMap(),
     // Palette state
@@ -378,6 +381,7 @@ class VectorGlowViewModel internal constructor(
     private var isInBlackoutWindow: Boolean = false
     private var activeDimmingZone: RoomZone? = null
     private var activeDimmingBrightness: Float? = null
+    private val zoneCooldownUntilMs = mutableMapOf<RoomZone, Long>()
     private var lastZoneDimWriteMs: Long = 0L
     private var hasInitializedCalibrationZone: Boolean = false
 
@@ -866,10 +870,16 @@ class VectorGlowViewModel internal constructor(
                         isAnimationActive = suppressIdle,
                         canResumeAiming = (_uiState.value.activePage == PAGE_AIMING),
                     )
+                    val autoLockedZone = recordStillnessAutoLock(snap, tickNow)
+                    val cooldownSnapshot = snapshotActiveZoneCooldowns(tickNow)
                     emitHapticCues(snap.hapticCues)
                     _uiState.update { state ->
                         val next = state.copy(
                             gesture = snap,
+                            zoneCooldownUntilMs = cooldownSnapshot,
+                            stillnessLockedZone = autoLockedZone ?: state.stillnessLockedZone,
+                            stillnessLockFeedbackSequence = state.stillnessLockFeedbackSequence +
+                                if (autoLockedZone != null) 1 else 0,
                             aimedZone = ZoneAimUiMath.computeAimedZoneState(
                                 profile = state.activeProfile,
                                 gesture = snap,
@@ -884,6 +894,9 @@ class VectorGlowViewModel internal constructor(
                         activePage = _uiState.value.activePage,
                         sensorActive = _uiState.value.sensorActive,
                     )
+                    if (autoLockedZone != null) {
+                        commitPendingZoneDimIfAny(nowMs = tickNow)
+                    }
                     if (snap.mode == GestureMode.IDLE && !shouldSuppressIdleExit()) {
                         stopForegroundSensorsAndDisconnect()
                         lastIdleExitCallback?.invoke()
@@ -918,6 +931,28 @@ class VectorGlowViewModel internal constructor(
         }
     }
 
+    private fun snapshotActiveZoneCooldowns(nowMs: Long): Map<RoomZone, Long> {
+        zoneCooldownUntilMs.entries.removeAll { nowMs >= it.value }
+        return zoneCooldownUntilMs.toMap()
+    }
+
+    private fun zoneAimTargetsAvailable(profile: AnchorProfile, nowMs: Long) =
+        ZoneTargeting.buildZoneAimTargets(profile).filter { target ->
+            val zone = RoomZone.fromAreaTag(target.id)
+            zone == null || nowMs >= (zoneCooldownUntilMs[zone] ?: Long.MIN_VALUE)
+        }
+
+    private fun recordStillnessAutoLock(snapshot: GestureSnapshot, nowMs: Long): RoomZone? {
+        val lockCue = snapshot.hapticCues.filterIsInstance<HapticCue.DimStillnessLocked>().firstOrNull()
+            ?: return null
+        val zone = RoomZone.fromAreaTag(lockCue.targetId) ?: activeDimmingZone ?: return null
+        zoneCooldownUntilMs[zone] = nowMs + ZONE_DETACH_COOLDOWN_MS
+        activeDimmingZone = zone
+        activeDimmingBrightness = lockCue.brightness
+        stageZonePitchDimUpdate(zone, lockCue.brightness)
+        return zone
+    }
+
     internal fun handleLiveVector(vec: Vec3, nowMs: Long, watchFaceUpZ: Float = 1.0f) {
         val state = _uiState.value
         val isAimPage = (state.activePage == PAGE_AIMING)
@@ -929,7 +964,11 @@ class VectorGlowViewModel internal constructor(
             return
         }
         val profile = state.activeProfile
-        val zoneTargets = ZoneTargeting.buildZoneAimTargets(profile)
+        val zoneTargets = if (isAimPage) {
+            zoneAimTargetsAvailable(profile, nowMs)
+        } else {
+            ZoneTargeting.buildZoneAimTargets(profile)
+        }
         val zoneStates = ZoneTargeting.aggregateZoneLightStates(profile, effectiveLightStates())
         val snapshot = gestureMachine.onSensorSample(
             liveVectorRaw = vec,
@@ -942,6 +981,8 @@ class VectorGlowViewModel internal constructor(
             canResumeAiming = isAimPage,
             gestureControlEnabled = isAimPage,
         )
+        val autoLockedZone = recordStillnessAutoLock(snapshot, nowMs)
+        val cooldownSnapshot = snapshotActiveZoneCooldowns(nowMs)
         emitHapticCues(snapshot.hapticCues)
 
         val reticle = if (isAimPage) {
@@ -958,6 +999,10 @@ class VectorGlowViewModel internal constructor(
                 liveVector = vec,
                 reticleCoordinate = reticle,
                 gesture = snapshot,
+                zoneCooldownUntilMs = cooldownSnapshot,
+                stillnessLockedZone = autoLockedZone ?: cur.stillnessLockedZone,
+                stillnessLockFeedbackSequence = cur.stillnessLockFeedbackSequence +
+                    if (autoLockedZone != null) 1 else 0,
                 aimedZone = ZoneAimUiMath.computeAimedZoneState(
                     profile = cur.activeProfile,
                     gesture = snapshot,
@@ -1123,8 +1168,28 @@ class VectorGlowViewModel internal constructor(
         nowMs: Long,
         forceCommit: Boolean,
     ) {
+        val updates = stageZonePitchDimUpdate(zone, brightness)
+        if (updates.isEmpty()) return
+
+        if (isInBlackoutWindow && !forceCommit) return
+        val elapsedSinceWrite = nowMs - lastZoneDimWriteMs
+        if (!forceCommit && elapsedSinceWrite < BrightnessRampMath.BLE_THROTTLE_INTERVAL_MS) {
+            return
+        }
+        lastZoneDimWriteMs = nowMs
+        viewModelScope.launch {
+            for ((targetId, nextState) in updates) {
+                controller.setState(targetId, nextState)
+            }
+        }
+    }
+
+    private fun stageZonePitchDimUpdate(
+        zone: RoomZone,
+        brightness: Float,
+    ): List<Pair<String, LightState>> {
         val zoneBulbs = ZoneTargeting.bulbsInZone(_uiState.value.activeProfile, zone)
-        if (zoneBulbs.isEmpty()) return
+        if (zoneBulbs.isEmpty()) return emptyList()
 
         val updates = ArrayList<Pair<String, LightState>>(zoneBulbs.size)
         for (bulb in zoneBulbs) {
@@ -1148,30 +1213,26 @@ class VectorGlowViewModel internal constructor(
                 ),
             )
         }
-
-        if (isInBlackoutWindow && !forceCommit) return
-        val elapsedSinceWrite = nowMs - lastZoneDimWriteMs
-        if (!forceCommit && elapsedSinceWrite < BrightnessRampMath.BLE_THROTTLE_INTERVAL_MS) {
-            return
-        }
-        lastZoneDimWriteMs = nowMs
-        viewModelScope.launch {
-            for ((targetId, nextState) in updates) {
-                controller.setState(targetId, nextState)
-            }
-        }
+        return updates
     }
 
     fun onAimingScreenTap() {
+        onAimingScreenTapAt(System.currentTimeMillis())
+    }
+
+    internal fun onAimingScreenTapAt(nowMs: Long) {
         val state = _uiState.value
         if (state.activePage != PAGE_AIMING) return
-        val nowMs = System.currentTimeMillis()
         val zoneStates = ZoneTargeting.aggregateZoneLightStates(state.activeProfile, effectiveLightStates())
         val snap = gestureMachine.onTap(
             lightStates = zoneStates,
             activeAnchor = AnchorId.COUCH,
             nowMs = nowMs,
         )
+        if (snap.mode == GestureMode.DIMMING && snap.lockedZone != null) {
+            activeDimmingZone = snap.lockedZone
+            activeDimmingBrightness = snap.targetBrightness
+        }
         emitHapticCues(snap.hapticCues)
         if (HapticCue.DimReleased in snap.hapticCues) {
             syncBlackoutPulse(
@@ -1914,6 +1975,7 @@ class VectorGlowViewModel internal constructor(
                 is HapticCue.DimStep -> haptics.dimStepTick()
                 HapticCue.DimReleased -> haptics.bezelDetent()
                 HapticCue.DimConfirmed -> haptics.dimEntered()
+                is HapticCue.DimStillnessLocked -> haptics.doubleTapLock()
                 HapticCue.AimResumed -> haptics.bezelDetent()
             }
         }
@@ -1942,6 +2004,7 @@ class VectorGlowViewModel internal constructor(
 
         private const val BLACKOUT_PULSE_OFF_MS = 280L
         private const val BLACKOUT_PULSE_LIT_MS = 650L
+        private const val ZONE_DETACH_COOLDOWN_MS = 4_000L
         private const val KEEP_SCREEN_ON_STILLNESS_MS = 16_000L
     }
 }

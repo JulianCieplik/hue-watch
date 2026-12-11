@@ -23,17 +23,21 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,16 +52,19 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.hierarchicalFocusGroup
+import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TimeText
 import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.remote.MoodGenerationPhase
@@ -70,6 +77,7 @@ import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.yield
 
@@ -92,6 +100,9 @@ fun PaletteScreen(
     onBeforeVoiceLaunch: () -> Unit,
     onVoiceTranscript: (String) -> Unit,
     onVoiceUnavailable: () -> Unit,
+    onBrightnessHoldStart: () -> Float = { 0.5f },
+    onBrightnessHoldUpdate: (Float, Boolean) -> Unit = { _, _ -> },
+    onBrightnessHoldEnd: (Float) -> Unit = {},
 ) {
     val focusRequester = remember { FocusRequester() }
     val palette = uiState.activePalette
@@ -99,6 +110,14 @@ fun PaletteScreen(
     val generationPhase = uiState.moodGenerationPhase
     val isGenerating = generationPhase == MoodGenerationPhase.PAINTING ||
         generationPhase == MoodGenerationPhase.MIXING
+    val activeRamp = uiState.activeBrightnessRamp?.takeIf { it.heldSceneId == null }
+
+    val coroutineScope = rememberCoroutineScope()
+    val hapticFeedback = LocalHapticFeedback.current
+    val currentIsGenerating by rememberUpdatedState(isGenerating)
+    val currentOnHoldStart by rememberUpdatedState(onBrightnessHoldStart)
+    val currentOnHoldUpdate by rememberUpdatedState(onBrightnessHoldUpdate)
+    val currentOnHoldEnd by rememberUpdatedState(onBrightnessHoldEnd)
 
     val speechLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -145,36 +164,68 @@ fun PaletteScreen(
     }
 
     val scenes = uiState.settings.savedScenes
-    val nextScene = remember(scenes, palette.id, palette.title) {
+    val nextScene = remember(scenes, uiState.activeMoodId, palette.id, palette.title) {
         if (scenes.isEmpty()) {
             null
         } else {
-            val idx = scenes.indexOfFirst { it.title == palette.title }
+            val idx = uiState.activeMoodId?.let { activeId ->
+                scenes.indexOfFirst { it.id == activeId }
+            }?.takeIf { it >= 0 } ?: scenes.indexOfFirst { it.title == palette.title }
             scenes.getOrNull((idx + 1).mod(scenes.size))
         }
     }
 
     ScreenScaffold(
-        timeText = { TimeText() },
+        timeText = {},
         modifier = Modifier
             .fillMaxSize()
-            .background(NightPalette.Black),
+            .background(NightPalette.Black)
+            .hierarchicalFocusGroup(active = isPageActive),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(NightPalette.Black)
+                .requestFocusOnHierarchyActive()
                 .onRotaryScrollEvent { event ->
-                    val pixels = if (event.verticalScrollPixels != 0f) {
-                        event.verticalScrollPixels
-                    } else {
-                        event.horizontalScrollPixels
-                    }
-                    onRotateDelta(pixels / 900f)
+                    val delta = PaletteRotaryPolicy.rotaryDeltaOrNull(
+                        isPageActive = isPageActive,
+                        verticalScrollPixels = event.verticalScrollPixels,
+                        horizontalScrollPixels = event.horizontalScrollPixels,
+                    ) ?: return@onRotaryScrollEvent false
+                    onRotateDelta(delta)
                     true
                 }
                 .focusRequester(focusRequester)
                 .focusable()
+                .pointerInput(Unit) {
+                    detectBrightnessHoldGesture(
+                        hapticFeedback = hapticFeedback,
+                        coroutineScope = coroutineScope,
+                        pass = PointerEventPass.Initial,
+                        shouldStartHold = { downPos, containerSize ->
+                            if (currentIsGenerating || containerSize.width <= 0 || containerSize.height <= 0) {
+                                false
+                            } else {
+                                val cx = containerSize.width / 2f
+                                val cy = containerSize.height / 2f
+                                val maxRadius = minOf(containerSize.width, containerSize.height) / 2f
+                                val ringInnerRadius = (maxRadius - 30.dp.toPx()).coerceAtLeast(maxRadius * 0.66f)
+                                val insideRing = hypot(downPos.x - cx, downPos.y - cy) < ringInnerRadius
+                                val inMiddleBand = downPos.y in (containerSize.height * 0.19f)..(containerSize.height * 0.71f)
+                                insideRing && inMiddleBand
+                            }
+                        },
+                        onTap = null,
+                        onHoldStart = { currentOnHoldStart() },
+                        onHoldUpdate = { brightness, ascending ->
+                            currentOnHoldUpdate(brightness, ascending)
+                        },
+                        onHoldEnd = { finalBrightness ->
+                            currentOnHoldEnd(finalBrightness)
+                        },
+                    )
+                }
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -295,6 +346,31 @@ fun PaletteScreen(
                         color = sampleColor,
                         radius = (if (isCenter) 2.4f else 1.8f).dp.toPx(),
                         center = dotCenter,
+                    )
+                }
+
+                // Subtle inner arc glow mirroring live hold-ramp brightness
+                if (activeRamp != null) {
+                    val arcRadius = (radius - 11.dp.toPx()).coerceAtLeast(16.dp.toPx())
+                    val arcInset = center - Offset(arcRadius, arcRadius)
+                    val arcSize = Size(arcRadius * 2f, arcRadius * 2f)
+                    drawArc(
+                        color = Color.White.copy(alpha = 0.16f),
+                        startAngle = -90f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = arcInset,
+                        size = arcSize,
+                        style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                    drawArc(
+                        color = Color.White.copy(alpha = 0.80f),
+                        startAngle = -90f,
+                        sweepAngle = 360f * activeRamp.brightness.coerceIn(0f, 1f),
+                        useCenter = false,
+                        topLeft = arcInset,
+                        size = arcSize,
+                        style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
                     )
                 }
             }
@@ -449,6 +525,42 @@ fun PaletteScreen(
                     }
                 }
             }
+
+            if (activeRamp != null) {
+                val pct = (activeRamp.brightness * 100f).roundToInt().coerceIn(0, 100)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xD90A0A0A))
+                        .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "$pct%",
+                        fontSize = 18.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = 0.18f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(fraction = activeRamp.brightness.coerceIn(0f, 1f))
+                                .background(Color.White.copy(alpha = 0.92f)),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -587,7 +699,7 @@ private fun FrontMoodRoomView(
                                     val ev = awaitPointerEvent()
                                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                     if (!ch.pressed) {
-                                        if (!moved) {
+                                        if (!moved && !ch.isConsumed) {
                                             onSelectTarget(hit.first.id)
                                             ch.consume()
                                         }

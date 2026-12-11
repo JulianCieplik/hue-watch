@@ -1,8 +1,11 @@
 package com.vectorglow.domain.gesture
 
 import com.vectorglow.data.model.AnchorId
+import com.vectorglow.data.model.AnchorProfile
+import com.vectorglow.data.model.BulbCoordinate
 import com.vectorglow.data.model.LightState
 import com.vectorglow.data.model.LightTarget
+import com.vectorglow.data.model.RoomZone
 import com.vectorglow.data.model.Vec3
 import com.vectorglow.domain.math.VectorMath
 import kotlin.math.PI
@@ -22,6 +25,7 @@ sealed interface HapticCue {
     data class DimStep(val percentStep: Int) : HapticCue
     data object DimReleased : HapticCue
     data object DimConfirmed : HapticCue
+    data class DimStillnessLocked(val targetId: String, val brightness: Float) : HapticCue
     data object AimResumed : HapticCue
 }
 
@@ -38,6 +42,9 @@ data class GestureConfig(
     val motionWakeCosThreshold: Float = 0.9990f,
     val dimStepHysteresis: Float = 0.015f,
     val dimStepCooldownMs: Long = 60L,
+    val stillnessAutoLockMs: Long = 2_000L,
+    val stillnessBrightnessDeadband: Float = 0.02f,
+    val stillnessPitchDeadbandDeg: Float = 2.5f,
     val confirmFaceDownMaxZ: Float = -0.35f,
     val resumeFaceUpMinZ: Float = 0.45f,
     val resumeHoldMs: Long = 1_500L,
@@ -54,7 +61,124 @@ data class GestureSnapshot(
     val inactivityRemainingMs: Long,
     val hapticCues: List<HapticCue>,
     val resumeProgress: Float = 0f,
-)
+    val stillnessProgress: Float = 0f,
+) {
+    val lockedZone: RoomZone?
+        get() = RoomZone.fromAreaTag(lockedTargetId)
+
+    val bestCandidateZone: RoomZone?
+        get() = RoomZone.fromAreaTag(bestCandidateId)
+}
+
+/**
+ * Resolves `LEFT`, `CENTER`, `RIGHT` zone aim targets from an [AnchorProfile]'s saved `Map Lights`
+ * layout and persisted zone calibration vectors.
+ */
+object ZoneTargeting {
+
+    fun bulbsByZone(targets: List<LightTarget>): Map<RoomZone, List<LightTarget>> =
+        targets.groupBy { RoomZone.forTarget(it) }
+
+    fun bulbsInZone(profile: AnchorProfile, zone: RoomZone): List<LightTarget> =
+        profile.targets.filter { RoomZone.forTarget(it) == zone }
+
+    fun nonEmptyZones(profile: AnchorProfile): List<RoomZone> {
+        val grouped = bulbsByZone(profile.targets)
+        return RoomZone.entries.filter { !grouped[it].isNullOrEmpty() }
+    }
+
+    /**
+     * Returns the saved calibrated vector for [zone], or derives it from the normalized vector
+     * sum of bulbs currently mapped to [zone] when no explicit zone vector has been saved yet.
+     */
+    fun resolveZoneVector(profile: AnchorProfile, zone: RoomZone): Vec3? {
+        val explicit = profile.zoneVectors[zone]?.normalized()?.takeIf { it != Vec3.ZERO }
+        if (explicit != null) return explicit
+        val zoneBulbs = bulbsInZone(profile, zone)
+        if (zoneBulbs.isEmpty()) return null
+        return VectorMath.averageNormalizedVectors(zoneBulbs.map { it.directionVector })
+            .takeIf { it != Vec3.ZERO }
+    }
+
+    /**
+     * Backfills missing [AnchorProfile.zoneVectors] for all non-empty zones from the normalized
+     * vector sum of bulbs currently mapped to each zone.
+     */
+    fun backfillMissingZoneVectors(profile: AnchorProfile): AnchorProfile {
+        val updated = profile.zoneVectors.toMutableMap()
+        var changed = false
+        for (zone in nonEmptyZones(profile)) {
+            val existing = updated[zone]?.normalized()?.takeIf { it != Vec3.ZERO }
+            if (existing == null) {
+                val derived = resolveZoneVector(profile, zone)
+                if (derived != null) {
+                    updated[zone] = derived
+                    changed = true
+                }
+            }
+        }
+        return if (changed) profile.copy(zoneVectors = updated) else profile
+    }
+
+    /**
+     * Builds active [LightTarget] entries for [GestureStateMachine] — one per non-empty zone
+     * (`LEFT`, `CENTER`, `RIGHT`), skipping zones with 0 bulbs assigned in `Map Lights`.
+     */
+    fun buildZoneAimTargets(profile: AnchorProfile): List<LightTarget> {
+        val grouped = bulbsByZone(profile.targets)
+        return RoomZone.entries.mapNotNull { zone ->
+            val bulbs = grouped[zone].orEmpty()
+            if (bulbs.isEmpty()) return@mapNotNull null
+            val vector = resolveZoneVector(profile, zone) ?: return@mapNotNull null
+            val coordX = when (zone) {
+                RoomZone.LEFT -> 0.17f
+                RoomZone.CENTER -> 0.50f
+                RoomZone.RIGHT -> 0.83f
+            }
+            val coordY = when (zone) {
+                RoomZone.CENTER -> 0.80f
+                RoomZone.LEFT, RoomZone.RIGHT -> 0.45f
+            }
+            LightTarget(
+                id = zone.name,
+                name = zone.displayLabel,
+                areaTag = zone.areaTag,
+                directionVector = vector,
+                coneThresholdCos = bulbs.map { it.coneThresholdCos }.average().toFloat(),
+                unlockThresholdCos = bulbs.map { it.unlockThresholdCos }.average().toFloat(),
+                coordinate = BulbCoordinate(coordX, coordY),
+            )
+        }
+    }
+
+    /**
+     * Aggregates per-bulb [LightState]s into per-zone states (`"LEFT"`, `"CENTER"`, `"RIGHT"`)
+     * so [GestureStateMachine] initializes dimming from the zone's live average brightness.
+     */
+    fun aggregateZoneLightStates(
+        profile: AnchorProfile,
+        lightStates: Map<String, LightState>,
+    ): Map<String, LightState> {
+        val grouped = bulbsByZone(profile.targets)
+        val out = LinkedHashMap<String, LightState>(grouped.size)
+        for ((zone, bulbs) in grouped) {
+            if (bulbs.isEmpty()) continue
+            val states = bulbs.mapNotNull { lightStates[it.id] }
+            if (states.isEmpty()) continue
+            val anyOn = states.any { it.isOn && it.brightness > 0.004f }
+            val avgBrightness = if (anyOn) {
+                states.map { if (it.isOn) it.brightness.coerceIn(0f, 1f) else 0f }.average().toFloat()
+            } else {
+                0f
+            }
+            out[zone.name] = LightState(
+                isOn = anyOn,
+                brightness = avgBrightness.coerceIn(0f, 1f),
+            )
+        }
+        return out
+    }
+}
 
 /**
  * Pure deterministic Aiming -> Dimming -> Idle state machine with cone hysteresis, steady-hold
@@ -78,6 +202,9 @@ class GestureStateMachine(
     private var currentBrightness: Float = 0.5f
     private var lastHapticStepBucket: Int = -1
     private var lastHapticStepTimeMs: Long = 0L
+    private var stillnessSinceMs: Long? = null
+    private var stillnessBrightnessAnchor: Float = 0f
+    private var stillnessPitchAnchorDeg: Float = 0f
     private var bedNightSafeActivated: Boolean = false
     private var lockedTargetWasOff: Boolean = false
     private var resumeUpSinceMs: Long? = null
@@ -117,6 +244,7 @@ class GestureStateMachine(
             lockedTargetId = null
             steadyReferenceVector = null
             resumeUpSinceMs = null
+            clearStillnessTimer()
         }
         if (mode == GestureMode.PAUSED) {
             if (canResumeAiming && lastWatchFaceUpZ >= config.resumeFaceUpMinZ) {
@@ -133,6 +261,8 @@ class GestureStateMachine(
                 resumeUpSinceMs = null
             }
         }
+        autoLockAfterStillness(nowMs, cues)
+
         val remaining = if (isAnimationActive) {
             config.idleTimeoutMs
         } else {
@@ -149,6 +279,7 @@ class GestureStateMachine(
             inactivityRemainingMs = remaining,
             hapticCues = cues,
             resumeProgress = pauseResumeProgress(nowMs),
+            stillnessProgress = stillnessProgressAt(nowMs),
         )
     }
 
@@ -228,6 +359,7 @@ class GestureStateMachine(
             steadyReferenceVector = null
             bedNightSafeActivated = false
             resumeUpSinceMs = null
+            clearStillnessTimer()
             touch(nowMs)
             cues += HapticCue.DimConfirmed
         }
@@ -237,6 +369,7 @@ class GestureStateMachine(
             lockedTargetId = null
             steadyReferenceVector = null
             resumeUpSinceMs = null
+            clearStillnessTimer()
         }
 
         when (mode) {
@@ -314,6 +447,7 @@ class GestureStateMachine(
                     lockedTargetId = null
                     steadyReferenceVector = null
                     bedNightSafeActivated = false
+                    clearStillnessTimer()
                     cues += HapticCue.DimReleased
 
                     if (bestId != null) {
@@ -346,6 +480,7 @@ class GestureStateMachine(
                     }.coerceIn(0f, 1f)
 
                     currentBrightness = mapped
+                    updateStillnessTimerIfAdjusted(nowMs, currentBrightness, filteredElevationDeg)
                     val candidateBucket = floor((mapped * 20f) + 1e-4f).toInt().coerceIn(0, 20)
                     val prevBucket = lastHapticStepBucket
                     if (prevBucket >= 0 && candidateBucket != prevBucket) {
@@ -367,6 +502,8 @@ class GestureStateMachine(
             }
         }
 
+        autoLockAfterStillness(nowMs, cues)
+
         val remaining = if (isAnimationActive) {
             config.idleTimeoutMs
         } else {
@@ -384,6 +521,7 @@ class GestureStateMachine(
             inactivityRemainingMs = remaining,
             hapticCues = cues,
             resumeProgress = pauseResumeProgress(nowMs),
+            stillnessProgress = stillnessProgressAt(nowMs),
         )
     }
 
@@ -415,10 +553,7 @@ class GestureStateMachine(
                 }
             }
             GestureMode.DIMMING -> {
-                mode = GestureMode.AIMING
-                lockedTargetId = null
-                steadyReferenceVector = null
-                bedNightSafeActivated = false
+                releaseControlState(cues = null)
                 cues += HapticCue.DimReleased
             }
             GestureMode.PAUSED, GestureMode.IDLE -> {
@@ -474,6 +609,53 @@ class GestureStateMachine(
         steadyReferenceVector = null
         bedNightSafeActivated = false
         resumeUpSinceMs = null
+        clearStillnessTimer()
+    }
+
+    private fun updateStillnessTimerIfAdjusted(
+        nowMs: Long,
+        brightness: Float,
+        pitchDeg: Float,
+    ) {
+        if (stillnessSinceMs == null) {
+            stillnessSinceMs = nowMs
+            stillnessBrightnessAnchor = brightness
+            stillnessPitchAnchorDeg = pitchDeg
+            return
+        }
+
+        val brightnessChanged = abs(brightness - stillnessBrightnessAnchor) >= config.stillnessBrightnessDeadband
+        val pitchChanged = abs(pitchDeg - stillnessPitchAnchorDeg) >= config.stillnessPitchDeadbandDeg
+        if (brightnessChanged || pitchChanged) {
+            stillnessSinceMs = nowMs
+            stillnessBrightnessAnchor = brightness
+            stillnessPitchAnchorDeg = pitchDeg
+        }
+    }
+
+    private fun stillnessProgressAt(nowMs: Long): Float {
+        if (mode != GestureMode.DIMMING) return 0f
+        val sinceMs = stillnessSinceMs ?: return 0f
+        val durationMs = config.stillnessAutoLockMs.coerceAtLeast(1L)
+        return ((nowMs - sinceMs).coerceAtLeast(0L).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun autoLockAfterStillness(nowMs: Long, cues: MutableList<HapticCue>) {
+        if (mode != GestureMode.DIMMING || stillnessProgressAt(nowMs) < 1f) return
+        val targetId = lockedTargetId ?: return
+        cues += HapticCue.DimStillnessLocked(targetId, currentBrightness)
+        mode = GestureMode.AIMING
+        lockedTargetId = null
+        steadyReferenceVector = null
+        bedNightSafeActivated = false
+        resumeUpSinceMs = null
+        clearStillnessTimer()
+    }
+
+    private fun clearStillnessTimer() {
+        stillnessSinceMs = null
+        stillnessBrightnessAnchor = 0f
+        stillnessPitchAnchorDeg = 0f
     }
 
     private fun pauseResumeProgress(nowMs: Long): Float {
@@ -506,6 +688,9 @@ class GestureStateMachine(
             existing?.brightness?.coerceIn(0f, 1f) ?: 0.5f
         }
         currentBrightness = baseBrightness
+        stillnessSinceMs = nowMs
+        stillnessBrightnessAnchor = currentBrightness
+        stillnessPitchAnchorDeg = elevDeg
         lastHapticStepBucket = floor((currentBrightness * 20f) + 1e-4f).toInt().coerceIn(0, 20)
         lastHapticStepTimeMs = nowMs - config.dimStepCooldownMs
         lastActivityMs = nowMs

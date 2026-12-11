@@ -1,0 +1,109 @@
+warning: in the working copy of 'wear/src/main/java/com/vectorglow/ui/BleScanScreen.kt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'wear/src/main/java/com/vectorglow/ui/BulbMapperScreen.kt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'wear/src/main/java/com/vectorglow/ui/GestureCalibrationScreen.kt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'wear/src/main/java/com/vectorglow/ui/MoodBrowserScreen.kt', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/wear/src/main/java/com/vectorglow/ui/BleScanScreen.kt b/wear/src/main/java/com/vectorglow/ui/BleScanScreen.kt[m
+[1mindex 997a301..8aed25a 100644[m
+[1m--- a/wear/src/main/java/com/vectorglow/ui/BleScanScreen.kt[m
+[1m+++ b/wear/src/main/java/com/vectorglow/ui/BleScanScreen.kt[m
+[36m@@ -39,7 +39,6 @@[m [mimport androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults[m
+ import androidx.wear.compose.foundation.rotary.rotaryScrollable[m
+ import androidx.wear.compose.material3.ScreenScaffold[m
+ import androidx.wear.compose.material3.Text[m
+[31m-import androidx.wear.compose.material3.TimeText[m
+ import com.vectorglow.data.model.ConnectionStatus[m
+ import com.vectorglow.data.model.RoomZone[m
+ import com.vectorglow.ui.theme.NightPalette[m
+[36m@@ -200,7 +199,7 @@[m [mfun BleScanScreen([m
+ [m
+     ScreenScaffold([m
+         scrollInfoProvider = ScrollInfoProvider(listState),[m
+[31m-        timeText = { TimeText() },[m
+[32m+[m[32m        timeText = {},[m
+         modifier = Modifier[m
+             .fillMaxSize()[m
+             .background(NightPalette.Black)[m
+[1mdiff --git a/wear/src/main/java/com/vectorglow/ui/BulbMapperScreen.kt b/wear/src/main/java/com/vectorglow/ui/BulbMapperScreen.kt[m
+[1mindex ec31e35..bb82ff8 100644[m
+[1m--- a/wear/src/main/java/com/vectorglow/ui/BulbMapperScreen.kt[m
+[1m+++ b/wear/src/main/java/com/vectorglow/ui/BulbMapperScreen.kt[m
+[36m@@ -41,7 +41,6 @@[m [mimport androidx.compose.ui.unit.dp[m
+ import androidx.compose.ui.unit.sp[m
+ import androidx.wear.compose.material3.ScreenScaffold[m
+ import androidx.wear.compose.material3.Text[m
+[31m-import androidx.wear.compose.material3.TimeText[m
+ import com.vectorglow.data.model.BulbCoordinate[m
+ import com.vectorglow.data.model.DefaultProfiles[m
+ import com.vectorglow.data.model.LightTarget[m
+[36m@@ -193,7 +192,7 @@[m [mfun BulbMapperScreen([m
+     }[m
+ [m
+     ScreenScaffold([m
+[31m-        timeText = { TimeText() },[m
+[32m+[m[32m        timeText = {},[m
+         modifier = Modifier[m
+             .fillMaxSize()[m
+             .background(NightPalette.Black),[m
+[1mdiff --git a/wear/src/main/java/com/vectorglow/ui/GestureCalibrationScreen.kt b/wear/src/main/java/com/vectorglow/ui/GestureCalibrationScreen.kt[m
+[1mindex 4e8da95..3a7439e 100644[m
+[1m--- a/wear/src/main/java/com/vectorglow/ui/GestureCalibrationScreen.kt[m
+[1m+++ b/wear/src/main/java/com/vectorglow/ui/GestureCalibrationScreen.kt[m
+[36m@@ -57,7 +57,6 @@[m [mimport androidx.compose.ui.unit.dp[m
+ import androidx.compose.ui.unit.sp[m
+ import androidx.wear.compose.material3.ScreenScaffold[m
+ import androidx.wear.compose.material3.Text[m
+[31m-import androidx.wear.compose.material3.TimeText[m
+ import com.vectorglow.data.model.RoomZone[m
+ import com.vectorglow.data.model.Vec3[m
+ import com.vectorglow.domain.gesture.ZoneTargeting[m
+[36m@@ -111,7 +110,7 @@[m [mfun GestureCalibrationScreen([m
+     val selectedIsSaved = profile.zoneVectors[selectedZone]?.let { it != Vec3.ZERO } == true[m
+ [m
+     ScreenScaffold([m
+[31m-        timeText = { TimeText() },[m
+[32m+[m[32m        timeText = {},[m
+         modifier = Modifier[m
+             .fillMaxSize()[m
+             .background(NightPalette.Black),[m
+[1mdiff --git a/wear/src/main/java/com/vectorglow/ui/MoodBrowserScreen.kt b/wear/src/main/java/com/vectorglow/ui/MoodBrowserScreen.kt[m
+[1mindex 7e05ef2..d8a0c95 100644[m
+[1m--- a/wear/src/main/java/com/vectorglow/ui/MoodBrowserScreen.kt[m
+[1m+++ b/wear/src/main/java/com/vectorglow/ui/MoodBrowserScreen.kt[m
+[36m@@ -88,7 +88,6 @@[m [mimport androidx.wear.compose.material3.ProgressIndicatorDefaults[m
+ import androidx.wear.compose.material3.ScreenScaffold[m
+ import androidx.wear.compose.material3.SurfaceTransformation[m
+ import androidx.wear.compose.material3.Text[m
+[31m-import androidx.wear.compose.material3.TimeText[m
+ import androidx.wear.compose.material3.lazy.TransformationSpec[m
+ import androidx.wear.compose.material3.lazy.rememberTransformationSpec[m
+ import androidx.wear.compose.material3.lazy.transformedHeight[m
+[36m@@ -421,7 +420,7 @@[m [mfun MoodBrowserScreen([m
+ [m
+     ScreenScaffold([m
+         scrollInfoProvider = scaffoldScrollInfoProvider,[m
+[31m-        timeText = { TimeText() },[m
+[32m+[m[32m        timeText = {},[m
+         // Disable right-edge ScrollIndicator so it never overlaps the 3 o'clock mic button.[m
+         scrollIndicator = {},[m
+         modifier = Modifier[m
+[1mdiff --git a/wear/src/main/java/com/vectorglow/ui/PaletteScreen.kt b/wear/src/main/java/com/vectorglow/ui/PaletteScreen.kt[m
+[1mindex 274989d..4de0cbe 100644[m
+[1m--- a/wear/src/main/java/com/vectorglow/ui/PaletteScreen.kt[m
+[1m+++ b/wear/src/main/java/com/vectorglow/ui/PaletteScreen.kt[m
+[36m@@ -65,7 +65,6 @@[m [mimport androidx.wear.compose.foundation.hierarchicalFocusGroup[m
+ import androidx.wear.compose.foundation.requestFocusOnHierarchyActive[m
+ import androidx.wear.compose.material3.ScreenScaffold[m
+ import androidx.wear.compose.material3.Text[m
+[31m-import androidx.wear.compose.material3.TimeText[m
+ import com.vectorglow.data.model.BulbCoordinate[m
+ import com.vectorglow.data.model.MoodScene[m
+ import com.vectorglow.data.remote.MoodGenerationPhase[m
+[36m@@ -177,7 +176,7 @@[m [mfun PaletteScreen([m
+     }[m
+ [m
+     ScreenScaffold([m
+[31m-        timeText = { TimeText() },[m
+[32m+[m[32m        timeText = {},[m
+         modifier = Modifier[m
+             .fillMaxSize()[m
+             .background(NightPalette.Black)[m

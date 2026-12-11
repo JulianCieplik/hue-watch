@@ -1,5 +1,10 @@
 package com.vectorglow.data.model
 
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.util.UUID
 import kotlin.math.sqrt
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -99,6 +104,41 @@ enum class CapabilityType {
 }
 
 /**
+ * Room zone grouping (`LEFT`, `CENTER`, `RIGHT`) aligned with the 2D `Map Lights` layout.
+ */
+@Serializable
+enum class RoomZone(
+    val areaTag: String,
+    val shortLabel: String,
+    val displayLabel: String,
+) {
+    LEFT("left", "L", "Left"),
+    CENTER("center", "C", "Center"),
+    RIGHT("right", "R", "Right"),
+    ;
+
+    companion object {
+        fun fromAreaTag(raw: String?): RoomZone? = when (raw?.trim()?.lowercase()) {
+            "left", "l" -> LEFT
+            "center", "centre", "c" -> CENTER
+            "right", "r" -> RIGHT
+            else -> null
+        }
+
+        fun forTarget(target: LightTarget): RoomZone {
+            val coordZone = target.coordinate?.let { coord ->
+                when {
+                    coord.uX < 0.333f -> LEFT
+                    coord.uX > 0.667f -> RIGHT
+                    else -> CENTER
+                }
+            }
+            return coordZone ?: fromAreaTag(target.areaTag) ?: CENTER
+        }
+    }
+}
+
+/**
  * Calibrated physical or virtual lamp target within an [AnchorProfile].
  */
 @Serializable
@@ -120,6 +160,7 @@ data class AnchorProfile(
     @SerialName("anchor_profile") val id: AnchorId,
     val targets: List<LightTarget>,
     @SerialName("forward_heading") val forwardHeading: Vec3? = null,
+    @SerialName("zone_vectors") val zoneVectors: Map<RoomZone, Vec3> = emptyMap(),
 )
 
 @Serializable
@@ -173,22 +214,68 @@ data class LightAssignment(
 )
 
 /**
- * Structured lighting scene aligned with Phase 2 Gemini/Postgres `{ title, palette_hex, assignments }`.
+ * Room-agnostic Stage 2 assignment wire item matching FastAPI `AssignmentSchema`:
+ * `area` in `"Left" | "Center" | "Right"`, snake_case `palette_index`, integer `brightness` 1..100,
+ * and uppercase `#RRGGBB` `hex`.
+ */
+@Serializable
+data class ZoneAssignmentWire(
+    val area: String,
+    val hex: String,
+    @SerialName("palette_index") val paletteIndex: Int,
+    val brightness: Int,
+)
+
+/**
+ * Structured lighting scene aligned with Phase 2 Gemini/Postgres `{ title, palette_hex, assignments }`,
+ * storing room-agnostic Stage 2 wire fields + client UUIDv4 + `pending_sync` flag alongside mapped
+ * BLE bulb assignments.
  */
 @Serializable
 data class MoodScene(
     val title: String,
     @SerialName("palette_hex") val paletteHex: List<String>,
-    val assignments: List<LightAssignment>,
+    val assignments: List<LightAssignment> = emptyList(),
     @SerialName("anchor_profile") val anchorProfile: AnchorId? = null,
     val transcript: String? = null,
-)
+    val id: String = UUID.randomUUID().toString(),
+    @SerialName("scene_description") val sceneDescription: String? = null,
+    @SerialName("wire_palette_hex") val wirePaletteHex: List<String> = emptyList(),
+    @SerialName("zone_assignments") val zoneAssignments: List<ZoneAssignmentWire> = emptyList(),
+    @SerialName("pending_sync") val pendingSync: Boolean = false,
+    @SerialName("use_count") val useCount: Int = 1,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("last_used_at") val lastUsedAt: String? = null,
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
+) {
+    fun effectiveWirePaletteHex(): List<String> =
+        if (wirePaletteHex.isNotEmpty()) wirePaletteHex else paletteHex
+
+    fun effectiveCreatedAtMs(): Long {
+        val parsed = parseIsoTimestampMs(createdAt)
+        return when {
+            parsed > 0L -> parsed
+            createdAtMs > 0L -> createdAtMs
+            else -> 0L
+        }
+    }
+
+    companion object {
+        fun parseIsoTimestampMs(raw: String?): Long {
+            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
+            return runCatching { Instant.parse(clean).toEpochMilli() }
+                .recoverCatching { OffsetDateTime.parse(clean).toInstant().toEpochMilli() }
+                .recoverCatching { LocalDateTime.parse(clean).toInstant(ZoneOffset.UTC).toEpochMilli() }
+                .getOrDefault(0L)
+                .coerceAtLeast(0L)
+        }
+    }
+}
 
 enum class ConnectionStatus {
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
     RECONNECTING,
-    SIMULATED,
     ERROR,
 }

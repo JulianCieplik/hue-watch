@@ -11,6 +11,7 @@ import com.vectorglow.data.model.LightState
 import com.vectorglow.data.model.LightTarget
 import com.vectorglow.data.model.MoodScene
 import com.vectorglow.data.model.Vec3
+import com.vectorglow.data.model.ZoneAssignmentWire
 import com.vectorglow.domain.animation.ColorSpace
 import com.vectorglow.domain.animation.CyclicPalette
 import java.io.IOException
@@ -418,17 +419,131 @@ object MoodSpatialMapper {
             generated.paletteHex
         }
 
+        val normalizedWirePalette = generated.paletteHex
+            .mapNotNull { MoodGenerationValidator.normalizeHexOrNull(it) }
+            .ifEmpty { alignedPaletteHex }
+        val normalizedZoneAssignments = generated.assignments.map { a ->
+            val hex = MoodGenerationValidator.normalizeHexOrNull(a.hex)
+                ?: normalizedWirePalette.getOrElse(a.paletteIndex.coerceIn(0, normalizedWirePalette.lastIndex)) {
+                    "#FFFFFF"
+                }
+            val paletteIdx = if (a.paletteIndex in normalizedWirePalette.indices &&
+                normalizedWirePalette[a.paletteIndex] == hex
+            ) {
+                a.paletteIndex
+            } else {
+                normalizedWirePalette.indexOf(hex).takeIf { it >= 0 }
+                    ?: a.paletteIndex.coerceIn(0, normalizedWirePalette.lastIndex.coerceAtLeast(0))
+            }
+            ZoneAssignmentWire(
+                area = normalizeAreaTitleCase(a.area),
+                hex = hex,
+                paletteIndex = paletteIdx,
+                brightness = a.brightness.coerceIn(1, 100),
+            )
+        }
+        val cleanTranscript = transcript.trim().ifBlank { generated.title }
+        val cleanDescription = generated.sceneDescription.trim().ifBlank { cleanTranscript }
+
         val scene = MoodScene(
             title = generated.title,
             paletteHex = alignedPaletteHex,
             assignments = lightAssignments,
             anchorProfile = AnchorId.COUCH,
-            transcript = transcript.trim(),
+            transcript = cleanTranscript,
+            sceneDescription = cleanDescription,
+            wirePaletteHex = normalizedWirePalette,
+            zoneAssignments = normalizedZoneAssignments,
         )
         return MappedGeneratedMood(
             scene = scene,
             pinnedOffsetsByTargetId = pinnedOffsets,
             targetStatesById = targetStates,
+        )
+    }
+
+    fun normalizeAreaTitleCase(raw: String): String = when (raw.trim().lowercase()) {
+        "left" -> "Left"
+        "right" -> "Right"
+        else -> "Center"
+    }
+
+    /**
+     * Re-maps any saved or server-fetched [MoodScene] onto the user's current calibrated `COUCH`
+     * [activeProfile] while preserving its identity (`id`), sync state, usage stats, and original
+     * room-agnostic Stage 2 wire fields.
+     */
+    fun resolveMoodSceneForProfile(
+        scene: MoodScene,
+        activeProfile: AnchorProfile,
+    ): MappedGeneratedMood {
+        val wirePalette = scene.effectiveWirePaletteHex()
+            .mapNotNull { MoodGenerationValidator.normalizeHexOrNull(it) }
+            .ifEmpty { listOf("#FF8C42", "#FFB563", "#3D2B56") }
+
+        val areaAssignments = if (scene.zoneAssignments.isNotEmpty()) {
+            scene.zoneAssignments.map { z ->
+                GeneratedAreaAssignment(
+                    area = normalizeAreaTitleCase(z.area),
+                    paletteIndex = z.paletteIndex.coerceIn(0, wirePalette.lastIndex),
+                    hex = MoodGenerationValidator.normalizeHexOrNull(z.hex)
+                        ?: wirePalette[z.paletteIndex.coerceIn(0, wirePalette.lastIndex)],
+                    brightness = z.brightness.coerceIn(1, 100),
+                )
+            }
+        } else {
+            val zonedTargets = assignZonesViewerRelative(activeProfile)
+            val fallbackZoneOrder = zonedTargets.map { it.zone }
+            val byId = scene.assignments.associateBy { it.hueLightId }
+            val orderedSource = if (byId.keys.containsAll(zonedTargets.map { it.target.id })) {
+                zonedTargets.mapIndexed { idx, z ->
+                    val a = byId.getValue(z.target.id)
+                    z.zone to a
+                }
+            } else {
+                scene.assignments.mapIndexed { idx, a ->
+                    val zone = a.areaTag?.trim()?.lowercase()?.takeIf { it in setOf("left", "center", "right") }
+                        ?: fallbackZoneOrder.getOrElse(idx) { "center" }
+                    zone to a
+                }
+            }
+            orderedSource.mapIndexed { idx, (zone, a) ->
+                val normHex = MoodGenerationValidator.normalizeHexOrNull(a.hex)
+                    ?: wirePalette[idx % wirePalette.size]
+                val pIdx = wirePalette.indexOf(normHex).takeIf { it >= 0 } ?: (idx % wirePalette.size)
+                GeneratedAreaAssignment(
+                    area = normalizeAreaTitleCase(zone),
+                    paletteIndex = pIdx,
+                    hex = normHex,
+                    brightness = (a.brightness * 100f).toInt().coerceIn(1, 100),
+                )
+            }
+        }
+
+        val generated = GeneratedMood(
+            title = scene.title,
+            sceneDescription = scene.sceneDescription?.takeIf { it.isNotBlank() }
+                ?: scene.transcript?.takeIf { it.isNotBlank() }
+                ?: scene.title,
+            paletteHex = wirePalette,
+            assignments = areaAssignments,
+        )
+        val mapped = mapToRoom(
+            generated = generated,
+            activeProfile = activeProfile,
+            transcript = scene.transcript ?: scene.title,
+        )
+        return mapped.copy(
+            scene = mapped.scene.copy(
+                id = scene.id,
+                sceneDescription = scene.sceneDescription ?: mapped.scene.sceneDescription,
+                wirePaletteHex = scene.wirePaletteHex.ifEmpty { mapped.scene.wirePaletteHex },
+                zoneAssignments = scene.zoneAssignments.ifEmpty { mapped.scene.zoneAssignments },
+                pendingSync = scene.pendingSync,
+                useCount = scene.useCount,
+                createdAt = scene.createdAt,
+                lastUsedAt = scene.lastUsedAt,
+            ),
         )
     }
 }

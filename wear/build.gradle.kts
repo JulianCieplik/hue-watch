@@ -18,6 +18,18 @@ val geminiApiKey: String = localProps.getProperty("GEMINI_API_KEY", "")
     .trim('"', '\'')
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
+val backendBaseUrl: String = localProps.getProperty("BACKEND_BASE_URL", "http://192.168.1.100:8000")
+    .trim()
+    .trim('"', '\'')
+    .trimEnd('/')
+    .ifEmpty { "http://192.168.1.100:8000" }
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+val backendApiKey: String = localProps.getProperty("BACKEND_API_KEY", "")
+    .trim()
+    .trim('"', '\'')
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.vectorglow"
@@ -30,6 +42,8 @@ android {
         versionCode = 1
         versionName = "0.1.0-phase1"
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
+        buildConfigField("String", "BACKEND_BASE_URL", "\"$backendBaseUrl\"")
+        buildConfigField("String", "BACKEND_API_KEY", "\"$backendApiKey\"")
     }
 
     buildTypes {
@@ -85,10 +99,12 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.okhttp)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.okhttp.mockwebserver)
     testImplementation("com.vaadin.external.google:android-json:0.0.20131108.vaadin1")
 }
